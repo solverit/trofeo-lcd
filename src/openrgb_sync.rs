@@ -55,19 +55,29 @@ pub fn spawn(device_match: String, poll_interval: Duration) -> SharedColor {
 
 async fn run(device_match: String, poll_interval: Duration, shared: SharedColor) {
     let mut warned_not_found = false;
-    loop {
+    while Arc::strong_count(&shared) > 1 {
         match OpenRgbClient::connect().await {
             Ok(client) => {
                 println!(
                     "OpenRGB: terhubung, cari device yang namanya mengandung '{device_match}'..."
                 );
-                loop {
-                    match poll_once(&client, &device_match).await {
+                while Arc::strong_count(&shared) > 1 {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        poll_once(&client, &device_match),
+                    )
+                    .await;
+                    let Ok(result) = result else {
+                        *shared.lock().unwrap() = None;
+                        break;
+                    };
+                    match result {
                         Ok(Some(color)) => {
                             *shared.lock().unwrap() = Some(color);
                             warned_not_found = false;
                         }
                         Ok(None) => {
+                            *shared.lock().unwrap() = None;
                             if !warned_not_found {
                                 eprintln!(
                                     "OpenRGB: tidak ada device dengan nama mengandung \
@@ -78,6 +88,7 @@ async fn run(device_match: String, poll_interval: Duration, shared: SharedColor)
                             }
                         }
                         Err(e) => {
+                            *shared.lock().unwrap() = None;
                             eprintln!("OpenRGB: koneksi terputus ({e}), mencoba reconnect...");
                             break; // keluar loop dalam -> reconnect di loop luar
                         }

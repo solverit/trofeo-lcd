@@ -37,19 +37,18 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use objc2::AnyThread;
 use objc2_core_audio::{
     kAudioAggregateDeviceNameKey, kAudioAggregateDeviceTapAutoStartKey,
-    kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
-    kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeInput,
-    kAudioEndPointDeviceIsPrivateKey, kAudioObjectPropertyElementMain,
-    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, AudioDeviceCreateIOProcID,
-    AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
+    kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioDevicePropertyScopeInput,
+    kAudioDevicePropertyStreamFormat, kAudioEndPointDeviceIsPrivateKey,
+    kAudioObjectPropertyElementMain, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
+    AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
     AudioDeviceStop, AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
     AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap,
     AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress, CATapDescription,
     CATapMuteBehavior,
 };
 use objc2_core_audio_types::{
-    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, AudioBufferList,
-    AudioStreamBasicDescription, AudioTimeStamp,
+    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatLinearPCM,
+    AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
 };
 use objc2_core_foundation::{
     kCFAllocatorDefault, kCFTypeArrayCallBacks, kCFTypeDictionaryKeyCallBacks,
@@ -57,11 +56,11 @@ use objc2_core_foundation::{
     CFString,
 };
 use objc2_foundation::{NSArray, NSNumber, NSString};
-use std::cell::UnsafeCell;
+
 use std::collections::VecDeque;
 use std::ffi::{c_void, CStr};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -84,11 +83,8 @@ const SPSC_CAPACITY: usize = 24_000;
 /// Tiap side cuma punya satu writer, jadi cukup dua counter atomik dengan
 /// release/acquire untuk mempublikasikan datanya — tanpa mutex.
 ///
-/// `buf` dibungkus `UnsafeCell` justru supaya tidak butuh `&mut` (dan dengan
-/// itu tidak butuh lock): yang violated Writing dilakukan oleh satu thread
-/// saja, jadi tidak ada data race. TSAN-safe selama aturan SPSC dijaga.
 struct SpscRing {
-    buf: UnsafeCell<Box<[f32]>>,
+    buf: Box<[AtomicU32]>,
     /// Indeks penulisan berikutnya (dimiliki producer).
     write: AtomicU64,
     /// Indeks pembacaan berikutnya (dimiliki consumer).
@@ -98,7 +94,7 @@ struct SpscRing {
 impl SpscRing {
     fn new() -> Self {
         Self {
-            buf: UnsafeCell::new(vec![0.0; SPSC_CAPACITY].into_boxed_slice()),
+            buf: (0..SPSC_CAPACITY).map(|_| AtomicU32::new(0)).collect(),
             write: AtomicU64::new(0),
             read: AtomicU64::new(0),
         }
@@ -113,12 +109,7 @@ impl SpscRing {
         if w.wrapping_sub(r) >= SPSC_CAPACITY as u64 {
             return;
         }
-        // SAFETY: hanya producer (IOProc) yang menulis, dan posisinya sudah
-        // dicek belum meny Hampiri(read) sehingga slot ini belum dibaca consumer.
-        unsafe {
-            let ptr = (*self.buf.get()).as_mut_ptr();
-            ptr.add((w % SPSC_CAPACITY as u64) as usize).write(sample);
-        }
+        self.buf[(w % SPSC_CAPACITY as u64) as usize].store(sample.to_bits(), Ordering::Relaxed);
         self.write.store(w.wrapping_add(1), Ordering::Release);
     }
 
@@ -128,9 +119,8 @@ impl SpscRing {
         if r == w {
             return None;
         }
-        // SAFETY: hanya consumer yang menggeser `read`, dan `write` di-load
-        // dengan acquire sehingga data di slot itu sudah terlihat.
-        let v = unsafe { (*self.buf.get()).as_ptr().add((r % SPSC_CAPACITY as u64) as usize).read() };
+        let v =
+            f32::from_bits(self.buf[(r % SPSC_CAPACITY as u64) as usize].load(Ordering::Relaxed));
         self.read.store(r.wrapping_add(1), Ordering::Release);
         Some(v)
     }
@@ -164,10 +154,13 @@ struct InputFormat {
 
 /// Loop utama: pasangkan tap ke default output device, stream ke `ring`, dan
 /// bangun ulang kalau device berganti atau capture mati di tengah jalan.
-pub fn run(ring: SharedRing) -> anyhow::Result<()> {
+pub fn run(ring: &SharedRing) -> anyhow::Result<()> {
     let mut reported: Option<String> = None;
 
     loop {
+        if std::sync::Arc::strong_count(ring) == 1 {
+            return Ok(());
+        }
         let host = cpal::default_host();
         let Some(dev) = host.default_output_device() else {
             if reported.is_none() {
@@ -189,7 +182,7 @@ pub fn run(ring: SharedRing) -> anyhow::Result<()> {
             reported = Some(uid.clone());
         }
 
-        if let Err(e) = capture(&uid, &name, &ring) {
+        if let Err(e) = capture(&uid, &name, ring) {
             eprintln!("Loopback audio gagal: {e:#}");
         }
         std::thread::sleep(WATCH_INTERVAL);
@@ -203,7 +196,14 @@ pub fn run(ring: SharedRing) -> anyhow::Result<()> {
 /// pemanggil untuk dilaporkan.
 fn capture(device_uid: &str, device_name: &str, ring: &SharedRing) -> anyhow::Result<()> {
     let (tap_id, tap_uid) = create_tap(device_uid)?;
+    let mut session = Loopback {
+        tap_id,
+        agg_id: None,
+        proc_id: None,
+        _ctx: None,
+    };
     let agg_id = create_aggregate(&tap_uid)?;
+    session.agg_id = Some(agg_id);
 
     let fmt = read_input_format(agg_id)?;
     anyhow::ensure!(
@@ -235,6 +235,7 @@ fn capture(device_uid: &str, device_name: &str, ring: &SharedRing) -> anyhow::Re
         callbacks: AtomicU64::new(0),
     });
 
+    session._ctx = Some(Arc::clone(&ctx));
     let mut proc_id: AudioDeviceIOProcID = None;
     let st = unsafe {
         AudioDeviceCreateIOProcID(
@@ -245,24 +246,15 @@ fn capture(device_uid: &str, device_name: &str, ring: &SharedRing) -> anyhow::Re
         )
     };
     if st != 0 {
-        cleanup(tap_id, agg_id, None);
         anyhow::bail!("AudioDeviceCreateIOProcID status {st}");
     }
 
+    anyhow::ensure!(proc_id.is_some(), "missing audio IOProc");
+    session.proc_id = proc_id;
     let st = unsafe { AudioDeviceStart(agg_id, proc_id) };
     if st != 0 {
-        cleanup(tap_id, agg_id, Some(proc_id));
         anyhow::bail!("AudioDeviceStart status {st}");
     }
-
-    // `ctx` dipin oleh `Arc` yang dipegang `session`; selama `session` hidup,
-    // alamat yang diberikan ke IOProc tetap valid.
-    let session = Loopback {
-        tap_id,
-        agg_id,
-        proc_id,
-        _ctx: Arc::clone(&ctx),
-    };
 
     let mut resampler = Resampler::new(fmt.sample_rate, SAMPLE_RATE as f64);
     let mut last_watch = Instant::now();
@@ -272,6 +264,9 @@ fn capture(device_uid: &str, device_name: &str, ring: &SharedRing) -> anyhow::Re
     let mut done = Vec::with_capacity(4096);
 
     loop {
+        if std::sync::Arc::strong_count(ring) == 1 {
+            return Ok(());
+        }
         // Kumpulkan semua sample yang tersedia, lalu resample sekali jalan.
         mono.clear();
         while let Some(s) = ctx.ring.pop() {
@@ -296,9 +291,7 @@ fn capture(device_uid: &str, device_name: &str, ring: &SharedRing) -> anyhow::Re
                 .and_then(|d| d.id().ok().map(|i| i.id().to_string()))
                 .unwrap_or_default();
             if still != device_uid {
-                println!(
-                    "Perangkat output berubah (dari {device_name:?}) — pasang ulang loopback"
-                );
+                println!("Perangkat output berubah (dari {device_name:?}) — pasang ulang loopback");
                 drop(session);
                 return Ok(());
             }
@@ -319,34 +312,27 @@ fn capture(device_uid: &str, device_name: &str, ring: &SharedRing) -> anyhow::Re
     }
 }
 
-/// Bongkar everything dengan urutan benar: hentikan IOProc dulu (dia yang
-/// memegang pointer ke device), baru aggregate device, lalu tap. Urutan lain
-/// meninggalkan device yatim di IORegistry tiap kali program start ulang.
-fn cleanup(tap_id: AudioObjectID, agg_id: AudioObjectID, proc_id: Option<AudioDeviceIOProcID>) {
-    unsafe {
-        if let Some(p) = proc_id {
-            if p.is_some() {
-                let _ = AudioDeviceStop(agg_id, p);
-                let _ = AudioDeviceDestroyIOProcID(agg_id, p);
-            }
-        }
-        let _ = AudioHardwareDestroyAggregateDevice(agg_id);
-        AudioHardwareDestroyProcessTap(tap_id);
-    }
-}
-
 /// Sesi yang otomatis dibongkar saat keluar dari `capture`.
 struct Loopback {
     tap_id: AudioObjectID,
-    agg_id: AudioObjectID,
+    agg_id: Option<AudioObjectID>,
     proc_id: AudioDeviceIOProcID,
     /// Menjaga `IoCtx` tetap hidup selama IOProc aktif.
-    _ctx: Arc<IoCtx>,
+    _ctx: Option<Arc<IoCtx>>,
 }
 
 impl Drop for Loopback {
     fn drop(&mut self) {
-        cleanup(self.tap_id, self.agg_id, Some(self.proc_id));
+        unsafe {
+            if let Some(agg) = self.agg_id {
+                if self.proc_id.is_some() {
+                    let _ = AudioDeviceStop(agg, self.proc_id);
+                    let _ = AudioDeviceDestroyIOProcID(agg, self.proc_id);
+                }
+                let _ = AudioHardwareDestroyAggregateDevice(agg);
+            }
+            AudioHardwareDestroyProcessTap(self.tap_id);
+        }
     }
 }
 
@@ -391,7 +377,14 @@ unsafe extern "C-unwind" fn io_proc(
     if ctx.non_interleaved {
         // Satu AudioBuffer per channel.
         let mut ptrs: [*const f32; 8] = [std::ptr::null(); 8];
-        let n = nbuf.min(8);
+        let n = channels;
+        if nbuf < n
+            || buffers[..n].iter().any(|b| {
+                b.mData.is_null() || b.mDataByteSize < first.mDataByteSize || b.mNumberChannels != 1
+            })
+        {
+            return 0;
+        }
         for (i, b) in buffers.iter().take(n).enumerate() {
             ptrs[i] = b.mData as *const f32;
         }
@@ -399,7 +392,7 @@ unsafe extern "C-unwind" fn io_proc(
             let mut sum = 0f32;
             for p in ptrs.iter().take(n) {
                 if !p.is_null() {
-                    sum += *p.add(i);
+                    sum += p.add(i).read_unaligned();
                 }
             }
             ctx.ring.push(sum / n as f32);
@@ -411,7 +404,7 @@ unsafe extern "C-unwind" fn io_proc(
             let mut sum = 0f32;
             let row = base.add(i * channels);
             for c in 0..channels {
-                sum += *row.add(c);
+                sum += row.add(c).read_unaligned();
             }
             ctx.ring.push(sum / channels as f32);
         }
@@ -534,8 +527,9 @@ impl Biquad {
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
-        let y =
-            self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
         self.x2 = self.x1;
         self.x1 = x;
         self.y2 = self.y1;
@@ -617,7 +611,15 @@ fn read_input_format(agg_id: AudioObjectID) -> anyhow::Result<InputFormat> {
         sample_rate: asbd.mSampleRate,
         channels: asbd.mChannelsPerFrame,
         non_interleaved: (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0,
-        is_float: (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0,
+        is_float: asbd.mFormatID == kAudioFormatLinearPCM
+            && asbd.mBitsPerChannel == 32
+            && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            && asbd.mBytesPerFrame
+                == if (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 {
+                    4
+                } else {
+                    asbd.mChannelsPerFrame.saturating_mul(4)
+                },
     })
 }
 
@@ -687,15 +689,21 @@ fn aggregate_props(tap_uid: &NSString) -> CFRetained<CFDictionary> {
         );
         set(
             kAudioAggregateDeviceUIDKey,
-            &*CFString::from_str(&format!("com.trofeo_lcd.loopback.{pid}"))
-                as *const _ as *const c_void,
+            &*CFString::from_str(&format!("com.trofeo_lcd.loopback.{pid}")) as *const _
+                as *const c_void,
         );
         set(
             kAudioAggregateDeviceTapListKey,
             &*taps as *const _ as *const c_void,
         );
-        set(kAudioAggregateDeviceTapAutoStartKey, &*yes() as *const _ as *const c_void);
-        set(kAudioEndPointDeviceIsPrivateKey, &*yes() as *const _ as *const c_void);
+        set(
+            kAudioAggregateDeviceTapAutoStartKey,
+            &*yes() as *const _ as *const c_void,
+        );
+        set(
+            kAudioEndPointDeviceIsPrivateKey,
+            &*yes() as *const _ as *const c_void,
+        );
         CFRetained::cast_unchecked::<CFDictionary>(d)
     }
 }
@@ -758,9 +766,7 @@ mod tests {
         // 1 detik sine 1 kHz pada 48 kHz.
         let n = in_rate as usize;
         let input: Vec<f32> = (0..n)
-            .map(|i| {
-                (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / in_rate).sin() as f32
-            })
+            .map(|i| (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / in_rate).sin() as f32)
             .collect();
 
         let mut out = Vec::new();
@@ -795,14 +801,17 @@ mod tests {
     fn captures_real_system_audio() {
         use crate::audio::{spawn_capture, take_latest};
 
-        let ring = spawn_capture().expect("mulai capture");
+        let ring = spawn_capture(0.005).expect("mulai capture");
         // Beri waktu tap + IOProc selesai setup.
         std::thread::sleep(Duration::from_millis(800));
 
         let tone = std::process::Command::new("/usr/bin/say")
             .args(["-o", "/tmp/trofeo_test.aiff", "one two three four"])
             .status();
-        assert!(tone.map(|s| s.success()).unwrap_or(false), "gagal bikin file nada");
+        assert!(
+            tone.map(|s| s.success()).unwrap_or(false),
+            "gagal bikin file nada"
+        );
 
         let mut player = std::process::Command::new("/usr/bin/afplay")
             .arg("/tmp/trofeo_test.aiff")
@@ -819,7 +828,7 @@ mod tests {
                 .spawn();
             for _ in 0..14 {
                 std::thread::sleep(Duration::from_millis(100));
-                let samples = take_latest(&ring, 4096);
+                let samples = take_latest(&ring, 4096).0;
                 let p = samples.iter().fold(0f32, |m, &v| m.max(v.abs()));
                 if p > peak {
                     peak = p;

@@ -16,7 +16,6 @@ pub enum Profile {
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
     Standard,
-    Terminal,
     Monitor,
 }
 
@@ -56,5 +55,45 @@ pub fn load(explicit: Option<&Path>) -> Result<Settings> {
             Ok(Settings::default())
         }
         Err(e) => Err(e).with_context(|| format!("Cannot read configuration {}", path.display())),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    Grid,
+    Classic,
+    InferenceLocal(Option<String>),
+    Monitor(String),
+}
+
+impl View {
+    pub fn resolve(profile: Profile, theme: Theme, url: Option<String>) -> Self {
+        match (profile, theme, url) {
+            (Profile::Grid, ..) => Self::Grid,
+            (Profile::Classic, ..) => Self::Classic,
+            (Profile::Inference, Theme::Monitor, Some(url)) => Self::Monitor(url),
+            (Profile::Inference, _, url) => Self::InferenceLocal(url),
+        }
+    }
+    pub fn local(&self) -> bool {
+        !matches!(self, Self::Monitor(_))
+    }
+    pub fn multimedia(&self) -> bool {
+        matches!(self, Self::Grid | Self::Classic)
+    }
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::Monitor(url) | Self::InferenceLocal(Some(url)) => Some(url),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::Classic => "classic",
+            Self::Monitor(_) => "remote monitor",
+            Self::InferenceLocal(Some(_)) => "local + AI",
+            Self::InferenceLocal(None) => "local without AI",
+        }
     }
 }

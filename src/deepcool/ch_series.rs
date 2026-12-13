@@ -1,8 +1,11 @@
 //! Driver display untuk CH Series & MORPHEUS: CH360/CH560 DIGITAL.
 
 use super::{DeepCpu, Gpu, Mode, AUTO_MODE_INTERVAL};
-use hidapi::HidApi;
-use std::{thread::sleep, time::{Duration, Instant}};
+use hidapi::HidDevice;
+use std::{
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 pub const DEFAULT_MODE: Mode = Mode::CpuTemperature;
 
@@ -54,13 +57,7 @@ impl Display {
         }
     }
 
-    pub fn run(&self, api: &HidApi, vid: u16, pid: u16) {
-        // Connect to device
-        let device = match api.open(vid, pid) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-
+    pub fn run(&self, device: &HidDevice) -> anyhow::Result<()> {
         // Display warning if a required module is missing
         if matches!(self.mode, Mode::CpuTemperature) {
             self.cpu.warn_temp();
@@ -73,9 +70,9 @@ impl Display {
 
         // Init sequence
         {
-            let mut init_data = data.clone();
+            let mut init_data = data;
             init_data[1] = 170;
-            device.write(&init_data).unwrap();
+            super::write_report(device, &init_data)?;
         }
 
         // Display loop
@@ -85,12 +82,18 @@ impl Display {
                 let mut mode = Mode::CpuTemperature;
                 loop {
                     // Initial update
-                    device.write(&self.status_message(&data, &mode, initial_update)).unwrap();
+                    super::write_report(
+                        device,
+                        &self.status_message(&data, &mode, initial_update),
+                    )?;
 
                     // Update until timeout
                     let timeout = Instant::now() + AUTO_MODE_INTERVAL;
                     while Instant::now() + self.update < timeout {
-                        device.write(&self.status_message(&data, &mode, self.update)).unwrap();
+                        super::write_report(
+                            device,
+                            &self.status_message(&data, &mode, self.update),
+                        )?;
                     }
 
                     // Make the next initial update faster to fit the timeframe
@@ -105,15 +108,15 @@ impl Display {
                 }
             }
             _ => loop {
-                device.write(&self.status_message(&data, &self.mode, self.update)).unwrap();
-            }
+                super::write_report(device, &self.status_message(&data, &self.mode, self.update))?;
+            },
         }
     }
 
     /// Reads the CPU status information and returns the data packet.
     fn status_message(&self, inital_data: &[u8; 64], mode: &Mode, update: Duration) -> [u8; 64] {
         // Clone the data packet
-        let mut data = inital_data.clone();
+        let mut data = *inital_data;
 
         // Read CPU utilization
         let cpu_instant = self.cpu.read_instant();
@@ -179,8 +182,16 @@ impl Display {
             }
         }
         // Status bar
-        data[2] = if cpu_usage < 15 { 1 } else { (cpu_usage as f32 / 10.0).round() as u8 };
-        data[7] = if gpu_usage < 15 { 1 } else { (gpu_usage as f32 / 10.0).round() as u8 };
+        data[2] = if cpu_usage < 15 {
+            1
+        } else {
+            (cpu_usage as f32 / 10.0).round() as u8
+        };
+        data[7] = if gpu_usage < 15 {
+            1
+        } else {
+            (gpu_usage as f32 / 10.0).round() as u8
+        };
 
         data
     }

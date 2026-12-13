@@ -75,7 +75,9 @@ static CACHE: Mutex<Option<(Instant, Option<Stats>)>> = Mutex::new(None);
 /// Baca statistik GPU AMD terbaru. Mengembalikan `None` kalau tidak ada node
 /// AMD sama sekali (GPU Intel/NVIDIA, atau belum ada GPU yang terpasang).
 pub fn read() -> Option<Stats> {
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((taken_at, snapshot)) = cache.as_ref() {
         if taken_at.elapsed() < CACHE_TTL {
             return *snapshot;
@@ -181,6 +183,7 @@ mod tests {
     /// End-to-end ke IOKit sungguhan: pada mesin ini ada GPU AMD, jadi
     /// `read()` harus mengembalikan minimal satu sensor.
     #[test]
+    #[ignore = "requires macOS IORegistry"]
     fn reads_live_gpu() {
         match read() {
             Some(s) => {
@@ -198,6 +201,7 @@ mod tests {
     /// tidak boleh spawn `ioreg` lagi. Kalau bocor, `gpu.rs` dan `gpu_amd.rs`
     /// akan masing-masing menjalankan `ioreg` sendiri di refresh yang sama.
     #[test]
+    #[ignore = "requires macOS IORegistry"]
     fn cache_avoids_second_spawn() {
         let first = read();
         let t0 = Instant::now();

@@ -25,10 +25,7 @@
 //!   sebelum dikirim.
 //! - Resolusi Trofeo Vision 9.16 LCD, menurut komentar pada source Python
 //!   asli, adalah **1920x462** — lihat konstanta [`TROFEO_VISION_9_16`].
-//! - Rotasi gambar: `Handshake::rotate_180` SELALU `false` sekarang (heuristik
-//!   otomatis sebelumnya, berdasar SUB byte, terbukti salah arah di hardware
-//!   nyata — lihat riwayat di git). Kalau panel Anda perlu rotasi 180°, atur
-//!   manual lewat `ROTATE_180_OVERRIDE` di `main.rs`, bukan lewat field ini.
+//! - User orientation comes from --rotate. The panel wire orientation is independent.
 //! - Endpoint bulk OUT/IN **tidak di-hardcode** — dideteksi otomatis dari
 //!   deskriptor USB device saat `open()` (cari interface dengan sepasang
 //!   endpoint bulk OUT+IN). Ini sengaja, karena alamat endpoint yang tertulis
@@ -43,11 +40,11 @@ use rusb::{Context, DeviceHandle, UsbContext};
 use std::time::Duration;
 use thiserror::Error;
 
-mod font;
 pub mod dxgi_capture;
+mod font;
 pub mod hid_lcd;
 mod screen;
-pub use screen::Screen;
+pub use screen::{Delivery, Screen};
 pub mod hotkey;
 /// Decoder JPEG untuk `--background` (baseline + progressive).
 pub mod jpeg_decode;
@@ -79,6 +76,10 @@ pub const TROFEO_VISION_9_16: Resolution = Resolution::new(1920, 462);
 
 #[derive(Debug, Error)]
 pub enum LcdError {
+    #[error("invalid framebuffer dimensions {0:?}")]
+    InvalidResolution(Resolution),
+    #[error("LCD reconnect failed: {0}")]
+    Reconnect(String),
     #[error("USB error: {0}")]
     Usb(#[from] rusb::Error),
     #[error("Thermalright LCD not found")]
@@ -87,6 +88,8 @@ pub enum LcdError {
     BadHandshake(Vec<u8>),
     #[error("perangkat HID (0416:5302): {0}")]
     Hid(String),
+    #[error("short USB transfer: {actual} of {expected} bytes")]
+    ShortTransfer { actual: usize, expected: usize },
     #[error("frame kosong")]
     EmptyFrame,
     #[error("frame {0} byte melebihi batas firmware {MAX_FRAME_BYTES} byte")]
@@ -96,6 +99,22 @@ pub enum LcdError {
 }
 
 pub type Result<T> = std::result::Result<T, LcdError>;
+
+fn check_transfer(actual: usize, expected: usize) -> Result<()> {
+    if actual != expected {
+        return Err(LcdError::ShortTransfer { actual, expected });
+    }
+    Ok(())
+}
+
+pub fn frame_interval(fps: f32) -> anyhow::Result<Duration> {
+    let interval = Duration::try_from_secs_f32(fps.recip())
+        .ok()
+        .filter(|d| !d.is_zero());
+    interval.ok_or_else(|| {
+        anyhow::anyhow!("FPS must give a finite positive frame interval (got {fps})")
+    })
+}
 
 /// Varian keluarga LY, terdeteksi otomatis dari PID saat `open()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,8 +155,6 @@ pub struct Handshake {
     pub raw_response: Vec<u8>,
     pub pm: u8,
     pub sub: u8,
-    /// Heuristik rotasi 180° — lihat catatan modul. `true` = putar 180° sebelum encode.
-    pub rotate_180: bool,
 }
 
 /// Resolusi layar dalam piksel.
@@ -156,6 +173,25 @@ pub enum Rotation {
     Deg270,
 }
 
+impl Rotation {
+    pub fn canvas(self, native: Resolution) -> Resolution {
+        match self {
+            Self::Deg90 | Self::Deg270 => Resolution::new(native.height, native.width),
+            _ => native,
+        }
+    }
+
+    fn wire_degrees(self, wire: u32) -> u32 {
+        let user = match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        };
+        (wire % 360 + 360 - user) % 360
+    }
+}
+
 impl Resolution {
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
@@ -164,6 +200,7 @@ impl Resolution {
 
 /// Handle ke perangkat LY LCD yang sudah terbuka.
 pub struct LyLcd {
+    pub(crate) identity: String,
     handle: DeviceHandle<Context>,
     iface: u8,
     variant: Variant,
@@ -191,6 +228,9 @@ impl LyLcd {
     /// hardcode — beberapa unit Trofeo Vision 9.16 ternyata memakai alamat
     /// endpoint yang berbeda dari yang tertulis di source Python asli.
     pub fn open() -> Result<Self> {
+        Self::open_matching(None)
+    }
+    pub(crate) fn open_matching(expected: Option<&str>) -> Result<Self> {
         let context = Context::new()?;
         for device in context.devices()?.iter() {
             let desc = device.device_descriptor()?;
@@ -201,7 +241,23 @@ impl LyLcd {
                 continue;
             };
 
-            let handle = device.open()?;
+            let handle = match device.open() {
+                Ok(h) => h,
+                Err(_) if expected.is_some() => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let ports = device.port_numbers().unwrap_or_default();
+            let serial = handle
+                .read_serial_number_string_ascii(&desc)
+                .unwrap_or_default();
+            let identity = if ports.is_empty() && serial.is_empty() {
+                String::new()
+            } else {
+                format!("{variant:?}:{}:{ports:?}:{serial}", device.bus_number())
+            };
+            if expected.is_some_and(|id| id != identity) {
+                continue;
+            }
             let config = device.active_config_descriptor()?;
 
             // Cari interface yang punya SEPASANG endpoint bulk OUT + IN.
@@ -233,6 +289,7 @@ impl LyLcd {
             handle.claim_interface(iface_num)?;
 
             return Ok(Self {
+                identity,
                 handle,
                 iface: iface_num,
                 variant,
@@ -286,11 +343,16 @@ impl LyLcd {
         let mut payload = vec![0u8; 16 + 2032];
         payload[..16].copy_from_slice(&HANDSHAKE_HEADER);
 
-        self.handle
-            .write_bulk(self.ep_write, &payload, HANDSHAKE_TIMEOUT)?;
+        check_transfer(
+            self.handle
+                .write_bulk(self.ep_write, &payload, HANDSHAKE_TIMEOUT)?,
+            payload.len(),
+        )?;
 
         let mut resp = vec![0u8; HANDSHAKE_READ_SIZE];
-        let n = self.handle.read_bulk(self.ep_read, &mut resp, HANDSHAKE_TIMEOUT)?;
+        let n = self
+            .handle
+            .read_bulk(self.ep_read, &mut resp, HANDSHAKE_TIMEOUT)?;
         resp.truncate(n);
 
         if resp.len() < 37 || resp[0] != 3 || resp[1] != 0xFF || resp[8] != 1 {
@@ -314,19 +376,10 @@ impl LyLcd {
             }
         };
 
-        // Heuristik lama (SUB 3/5 -> 180°, SUB 4 -> 0°) TERBUKTI SALAH di
-        // hardware nyata: unit dengan PM=65 SUB=3 justru tampil upside-down
-        // ketika rotate_180=true. Daripada menebak lagi, default sekarang
-        // TIDAK merotasi apa pun — kalau panel Anda ternyata butuh rotasi
-        // 180°, pakai override manual di `main.rs` (`ROTATE_180_OVERRIDE`)
-        // daripada bergantung ke field ini.
-        let rotate_180 = false;
-
         Ok(Handshake {
             raw_response: resp,
             pm,
             sub,
-            rotate_180,
         })
     }
 
@@ -351,13 +404,28 @@ impl LyLcd {
             } else {
                 remaining
             };
-            self.handle
-                .write_bulk(self.ep_write, &frame[pos..pos + write_size], WRITE_TIMEOUT)?;
+            check_transfer(
+                self.handle.write_bulk(
+                    self.ep_write,
+                    &frame[pos..pos + write_size],
+                    WRITE_TIMEOUT,
+                )?,
+                write_size,
+            )?;
             pos += USB_WRITE_SIZE;
         }
 
         let mut ack = [0u8; HANDSHAKE_READ_SIZE];
-        self.handle.read_bulk(self.ep_read, &mut ack, READ_TIMEOUT)?;
+        if self
+            .handle
+            .read_bulk(self.ep_read, &mut ack, READ_TIMEOUT)?
+            == 0
+        {
+            return Err(LcdError::ShortTransfer {
+                actual: 0,
+                expected: 1,
+            });
+        }
         Ok(())
     }
 
@@ -374,15 +442,14 @@ impl LyLcd {
         self.write_frame(&frame)
     }
 
-    /// Rangkaian: encode `Framebuffer` ke JPEG lalu kirim.
-    /// Framebuffer selalu landscape (1920x462). Rotasi 90/270 sudah diterapkan
-    /// saat menggambar (framebuffer portrait sementara dirotasi ke landscape).
-    /// Hanya rotasi 180 yang applied di sini.
-    pub fn send_framebuffer(&self, fb: &Framebuffer, quality: u8, rotation: Rotation) -> Result<()> {
-        let jpeg = match rotation {
-            Rotation::Deg180 => fb.rotated_180().to_jpeg(quality)?,
-            _ => fb.to_jpeg(quality)?,
-        };
+    /// Accept a logical canvas in the requested user orientation.
+    pub fn send_framebuffer(
+        &self,
+        fb: &Framebuffer,
+        quality: u8,
+        rotation: Rotation,
+    ) -> Result<()> {
+        let jpeg = fb.panel_jpeg(TROFEO_VISION_9_16, rotation, 0, quality)?;
         self.send_frame(&jpeg)
     }
 
@@ -404,7 +471,11 @@ fn build_chunks(variant: Variant, payload: &[u8]) -> Vec<u8> {
     for i in 0..num_chunks {
         let offset = i * CHUNK_SIZE;
         let is_last = i == num_chunks - 1;
-        let data_len = if is_last { last_chunk_data } else { CHUNK_DATA_SIZE };
+        let data_len = if is_last {
+            last_chunk_data
+        } else {
+            CHUNK_DATA_SIZE
+        };
 
         chunks[offset] = 0x01;
         chunks[offset + 1] = 0xFF;
@@ -434,6 +505,7 @@ fn build_chunks(variant: Variant, payload: &[u8]) -> Vec<u8> {
 
 /// Buffer piksel RGB888 yang bisa diisi manual (teks, grafik, monitoring
 /// CPU/GPU, dll), lalu di-encode ke JPEG untuk dikirim ke panel.
+#[derive(Clone)]
 pub struct Framebuffer {
     width: u32,
     height: u32,
@@ -441,12 +513,33 @@ pub struct Framebuffer {
 }
 
 impl Framebuffer {
+    /// For fixed, known panel sizes. Use try_new for dimensions supplied at runtime.
     pub fn new(resolution: Resolution) -> Self {
-        Self {
-            width: resolution.width,
-            height: resolution.height,
-            pixels: vec![0u8; (resolution.width * resolution.height * 3) as usize],
-        }
+        Self::try_new(resolution).expect("unsupported framebuffer size")
+    }
+    pub fn try_new(resolution: Resolution) -> Result<Self> {
+        let Resolution { width, height } = resolution;
+        // Indices use u32, JPEG dimensions use u16. Bound allocation even on 64-bit hosts.
+        let len = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| {
+                n > 0
+                    && n <= 256 * 1024 * 1024
+                    && width <= u16::MAX as u32
+                    && height <= u16::MAX as u32
+            })
+            .ok_or(LcdError::InvalidResolution(resolution))?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(len as usize)
+            .map_err(|_| LcdError::InvalidResolution(resolution))?;
+        pixels.resize(len as usize, 0);
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
     }
 
     pub fn width(&self) -> u32 {
@@ -499,6 +592,7 @@ impl Framebuffer {
     /// per baris, isi piksel pertama lalu gandakan sisanya lewat `copy_within`
     /// (doubling, sama seperti `clear`) — bukan `set_pixel` per piksel dengan
     /// bounds-check individual, dan tanpa alokasi heap tambahan sama sekali.
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_rect(&mut self, x0: u32, y0: u32, w: u32, h: u32, r: u8, g: u8, b: u8) {
         let x0 = x0.min(self.width);
         let y0 = y0.min(self.height);
@@ -532,7 +626,17 @@ impl Framebuffer {
     ///
     /// Mengembalikan lebar total teks dalam piksel (berguna untuk
     /// menengahkan/menyusun teks lain).
-    pub fn draw_text(&mut self, x: u32, y: u32, text: &str, r: u8, g: u8, b: u8, scale: u32) -> u32 {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        &mut self,
+        x: u32,
+        y: u32,
+        text: &str,
+        r: u8,
+        g: u8,
+        b: u8,
+        scale: u32,
+    ) -> u32 {
         let scale = scale.max(1);
         let advance = (font::GLYPH_WIDTH + 1) * scale;
         let mut cursor_x = x;
@@ -611,12 +715,37 @@ impl Framebuffer {
         font::GLYPH_HEIGHT * scale.max(1)
     }
 
-    /// Salinan yang diputar 180° (dipakai saat `Handshake::rotate_180 == true`).
+    fn panel_jpeg(
+        &self,
+        native: Resolution,
+        rotation: Rotation,
+        wire: u32,
+        quality: u8,
+    ) -> Result<Vec<u8>> {
+        let size = Resolution::new(self.width, self.height);
+        if rotation.canvas(native) != size {
+            return Err(LcdError::InvalidResolution(size));
+        }
+        let image = self.oriented(rotation, wire);
+        image.as_ref().unwrap_or(self).jpeg_for_panel(quality)
+    }
+
+    // Compose user and wire rotations, avoiding a second full-frame copy.
+    fn oriented(&self, rotation: Rotation, wire: u32) -> Option<Self> {
+        match rotation.wire_degrees(wire) {
+            90 => Some(self.rotated_90()),
+            180 => Some(self.rotated_180()),
+            270 => Some(self.rotated_270()),
+            _ => None,
+        }
+    }
+
     pub fn rotated_180(&self) -> Framebuffer {
         let mut out = Framebuffer::new(Resolution::new(self.width, self.height));
         for y in 0..self.height {
             for x in 0..self.width {
-                let src = (((self.height - 1 - y) * self.width + (self.width - 1 - x)) * 3) as usize;
+                let src =
+                    (((self.height - 1 - y) * self.width + (self.width - 1 - x)) * 3) as usize;
                 let dst = ((y * self.width + x) * 3) as usize;
                 out.pixels[dst..dst + 3].copy_from_slice(&self.pixels[src..src + 3]);
             }
@@ -650,6 +779,18 @@ impl Framebuffer {
         out
     }
 
+    // A rotated frame or a new overlay can exceed the initial size estimate.
+    pub(crate) fn jpeg_for_panel(&self, mut quality: u8) -> Result<Vec<u8>> {
+        loop {
+            match self.to_jpeg(quality) {
+                Err(LcdError::FrameTooLarge(_)) if quality > 1 => {
+                    quality = quality.saturating_sub(15).max(1)
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Encode ke JPEG. `quality` 1-100. Mengembalikan error kalau hasilnya
     /// melebihi `MAX_FRAME_BYTES` (turunkan `quality` kalau kejadian).
     pub fn to_jpeg(&self, quality: u8) -> Result<Vec<u8>> {
@@ -658,7 +799,12 @@ impl Framebuffer {
         let mut out = Vec::new();
         let encoder = Encoder::new(&mut out, quality);
         encoder
-            .encode(&self.pixels, self.width as u16, self.height as u16, ColorType::Rgb)
+            .encode(
+                &self.pixels,
+                self.width as u16,
+                self.height as u16,
+                ColorType::Rgb,
+            )
             .map_err(|e| LcdError::Jpeg(e.to_string()))?;
 
         if out.len() > MAX_FRAME_BYTES {
@@ -671,6 +817,30 @@ impl Framebuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_transfers_and_frame_intervals() {
+        assert!(check_transfer(4096, 4096).is_ok());
+        assert!(check_transfer(0, 4096).is_err());
+        assert!(check_transfer(2047, 2048).is_err());
+        assert!(check_transfer(2048, 2048).is_ok());
+        for fps in [0., -1., 1e-30, 1e30, f32::NAN, f32::INFINITY] {
+            assert!(frame_interval(fps).is_err());
+        }
+        assert_eq!(frame_interval(2.).unwrap(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn oversized_jpeg_falls_back_to_lower_quality() {
+        let mut fb = Framebuffer::new(TROFEO_VISION_9_16);
+        let mut v = 123u32;
+        for b in fb.as_bytes_mut() {
+            v = v.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (v >> 24) as u8;
+        }
+        assert!(matches!(fb.to_jpeg(100), Err(LcdError::FrameTooLarge(_))));
+        assert!(fb.jpeg_for_panel(100).unwrap().len() <= MAX_FRAME_BYTES);
+    }
 
     #[test]
     fn chunk_count_has_trailing_empty_chunk_on_exact_multiple() {
@@ -707,7 +877,53 @@ mod tests {
         fb.set_pixel(1, 1, 2, 0, 0);
         let rotated = fb.rotated_180();
         assert_eq!(rotated.as_bytes()[0], 2); // (0,0) rotated <- (1,1) asli
-        let idx_11 = ((1 * 2 + 1) * 3) as usize;
+        let idx_11 = ((2 + 1) * 3) as usize;
         assert_eq!(rotated.as_bytes()[idx_11], 1); // (1,1) rotated <- (0,0) asli
     }
+}
+
+#[test]
+fn validate_frame_sizes_before_allocation() {
+    for (w, h) in [
+        (0, 1),
+        (1, 0),
+        (65536, 1),
+        (65535, 65535),
+        (u32::MAX, u32::MAX),
+    ] {
+        assert!(Framebuffer::try_new(Resolution::new(w, h)).is_err());
+    }
+}
+
+#[test]
+fn user_and_device_orientation_compose() {
+    let mut image = Framebuffer::new(Resolution::new(3, 2));
+    for (i, p) in image.as_bytes_mut().chunks_mut(3).enumerate() {
+        p[0] = i as u8;
+    }
+    let expected = [
+        [0, 1, 2, 3, 4, 5],
+        [3, 0, 4, 1, 5, 2],
+        [5, 4, 3, 2, 1, 0],
+        [2, 5, 1, 4, 0, 3],
+    ];
+    for (i, r) in [
+        Rotation::Deg0,
+        Rotation::Deg90,
+        Rotation::Deg180,
+        Rotation::Deg270,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for j in 0..4 {
+            let frame = image.oriented(r, j as u32 * 90);
+            let frame = frame.as_ref().unwrap_or(&image);
+            let values: Vec<_> = frame.as_bytes().chunks(3).map(|p| p[0]).collect();
+            assert_eq!(values, expected[(j + 4 - i) % 4]);
+        }
+    }
+    assert!(image
+        .panel_jpeg(Resolution::new(3, 2), Rotation::Deg90, 0, 75)
+        .is_err());
 }

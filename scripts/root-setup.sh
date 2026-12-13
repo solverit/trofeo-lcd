@@ -18,7 +18,7 @@ rule=/etc/udev/rules.d/99-trofeo-lcd.rules
 if command -v apt-get >/dev/null; then
     apt-get update -qq
     apt-get install -y --no-install-recommends build-essential pkg-config \
-        libusb-1.0-0-dev libudev-dev libpulse-dev
+        libusb-1.0-0-dev libudev-dev libpulse-dev pulseaudio-utils
 else
     echo "Install the libudev and PulseAudio development packages with your package manager."
 fi

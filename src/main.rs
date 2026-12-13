@@ -16,43 +16,52 @@
 //! Tuning cepat lainnya ada di konstanta `NUM_BARS`, `FFT_SIZE`, dll di bawah.
 
 #[cfg(target_os = "macos")]
-mod smc_macos;
-mod background;
-mod audio;
-#[cfg(target_os = "macos")]
 mod amd_gpu_macos;
 #[cfg(target_os = "macos")]
-mod audio_macos;
-#[cfg(target_os = "macos")]
 mod amd_pm_macos;
+mod audio;
+#[cfg(target_os = "macos")]
+mod audio_macos;
+mod background;
+mod charts;
+mod classic;
+mod cli;
 mod cpu_freq;
 mod cpu_sensor;
+mod dashboard;
 mod deepcool;
 mod foreground;
 mod gpu;
 mod gpu_amd;
-mod inferrig;
-mod settings;
-mod dashboard;
-mod monitor;
 mod grid;
-use dashboard::{draw_inference, Palette, Readings};
-use settings::{Profile, Theme};
+mod inferrig;
 mod media;
+mod monitor;
 mod netdisk;
 mod openrgb_sync;
 mod pawnio;
-
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+mod sensors;
+mod settings;
+#[cfg(target_os = "macos")]
+mod smc_macos;
+mod telemetry;
 
 use chrono::Local;
-use rustfft::num_complex::Complex32;
-use rustfft::FftPlanner;
-use sysinfo::System;
-use trofeo_lcd::Screen;
-use trofeo_lcd::{hotkey, png_save};
-use trofeo_lcd::{Framebuffer, Resolution, Rotation};
+use classic::{draw_bars, draw_game_dashboard, draw_idle_clock, draw_status_lines};
+use cli::parse_args;
+use dashboard::{draw_inference, Palette};
+use rustfft::{num_complex::Complex32, FftPlanner};
+use settings::View;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use trofeo_lcd::{hotkey, png_save, Framebuffer, Resolution, Rotation, Screen};
+#[cfg(test)]
+use {
+    classic::{classic_top, clock_scales},
+    cli::{parse_args_from, DEFAULT_SILENCE_THRESHOLD},
+    sensors::Readings,
+    settings::{Profile, Theme},
+};
 
 /// Jumlah bar EQ yang digambar.
 const NUM_BARS: usize = 48;
@@ -65,13 +74,6 @@ const FREQ_MAX: f32 = 16_000.0;
 
 /// Skala teks status (dipakai baris CPU/GPU/NET/DISK/VOL & now-playing).
 const STATUS_TEXT_SCALE: u32 = 3;
-/// Seberapa besar background diredupkan saat dimuat (persen). Diproses SEKALI
-/// di awal, jadi nol biaya per frame. 0 = tidak diredupkan.
-///
-/// Nilainya sengaja rendah supaya gambar tetap seenak mungkin dilihat;
-/// keterbacaan yang mana pun belum tetap dijamin auto-kontras per baris
-/// (`background::Background::text_color_for`), bukan oleh redupkan ini.
-const DEFAULT_BACKGROUND_DIM: u8 = 15;
 /// Kecepatan scroll teks "now playing" yang kepanjangan, dalam piksel/detik.
 const MARQUEE_SPEED_PX_S: f32 = 45.0;
 /// Jarak kosong antar pengulangan teks saat scroll (biar keliatan seperti
@@ -165,32 +167,8 @@ impl Marquee {
     }
 }
 
-/// Nilai default argumen CLI (lihat `Config` & `parse_args`) — semua bisa
-/// dioverride lewat `--idle-fps`, `--active-fps`, dll.
-const DEFAULT_IDLE_FPS: f32 = 2.0;
-const DEFAULT_ACTIVE_FPS: f32 = 15.0;
-/// Ambang batas puncak amplitude time-domain (0.0-1.0) untuk dianggap "diam".
-/// Nilai audio digital murni (bukan noise mikrofon) biasanya benar-benar 0
-/// saat diam, jadi ambang kecil ini terutama jaga-jaga dari noise/DC-offset
-/// sangat kecil dari path capture WASAPI.
-const DEFAULT_SILENCE_THRESHOLD: f32 = 0.005;
-/// Berapa lama harus diam TERUS-MENERUS sebelum turun ke `idle-fps` — supaya
-/// tidak "kedip-kedip" antar FPS pas ada jeda pendek di antara lagu/suara.
-/// Naik ke `active-fps` sebaliknya SELALU langsung (tanpa delay) begitu ada
-/// suara, supaya visualizer tetap responsif.
-const DEFAULT_SILENCE_TIMEOUT_MS: u64 = 800;
 /// Seberapa sering info sistem (CPU/mem, lumayan mahal) di-refresh.
 const SYSINFO_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
-
-fn parse_rotation(deg: u32) -> anyhow::Result<Rotation> {
-    match deg {
-        0 => Ok(Rotation::Deg0),
-        90 => Ok(Rotation::Deg90),
-        180 => Ok(Rotation::Deg180),
-        270 => Ok(Rotation::Deg270),
-        other => anyhow::bail!("--rotate: {other} tidak valid (pakai 0, 90, 180, atau 270)"),
-    }
-}
 
 fn is_portrait(rotation: Rotation) -> bool {
     matches!(rotation, Rotation::Deg90 | Rotation::Deg270)
@@ -205,422 +183,7 @@ enum ColorMode {
     Custom(u8, u8, u8),
 }
 
-/// Default interval polling warna OpenRGB (lihat `--openrgb-poll-ms`).
-const DEFAULT_OPENRGB_POLL_MS: u64 = 300;
-
-/// Default interval pengiriman data ke display DeepCool (lihat
-/// `--deepcool-update-ms`).
-const DEFAULT_DEEPCOOL_UPDATE_MS: u64 = 1000;
-
-/// Konfigurasi dari argumen command-line (lihat `parse_args`).
-struct Config {
-    idle_fps: f32,
-    active_fps: f32,
-    silence_threshold: f32,
-    silence_timeout: Duration,
-    color_mode: ColorMode,
-    /// Kalau `Some`, warna bar EQ mengikuti (polling) warna device OpenRGB
-    /// yang namanya mengandung string ini — lihat `src/openrgb_sync.rs`.
-    /// `color_mode` di atas dipakai sebagai fallback selama belum ada
-    /// pembacaan pertama yang berhasil (OpenRGB belum jalan/device belum
-    /// ketemu).
-    openrgb_device: Option<String>,
-    openrgb_poll_ms: u64,
-    /// Path gambar background (PNG/BMP). Kalau `None`, layar digambar polos
-    /// seperti biasa. Lihat `src/background.rs`.
-    background: Option<std::path::PathBuf>,
-    /// Berapa persen background diredupkan saat dimuat.
-    background_dim: u8,
-    /// Kalau `true`, jendela terminal disembunyikan (`FreeConsole`) begitu
-    /// argumen selesai diparse — dipakai untuk jalan dari Task Scheduler/
-    /// shortcut tanpa menampilkan jendela. Tidak menulis log ke file manapun.
-    /// Hanya berlaku di Windows — di OS lain diabaikan (dengan peringatan).
-    hide_console: bool,
-    /// Integrasi DeepCool Digital (kirim data CPU ke display cooler/casing
-    /// DeepCool via HID) — aktif secara default, bisa dimatikan dengan
-    /// `--no-deepcool`.
-    deepcool_enabled: bool,
-    /// Interval pengiriman data ke display DeepCool, ms (dibatasi 100-2000).
-    deepcool_update_ms: u64,
-    /// Global hotkey tangkapan layar LCD sebagai PNG ke Desktop
-    /// — (virtual-key code, label asli dari argumen). `None` = NONAKTIF
-    /// (default); aktif hanya kalau `--screenshot-key` diberikan.
-    screenshot_key: Option<(u32, String)>,
-    /// Rotasi layar (0/90/180/270 derajat).
-    rotation: Rotation,
-    /// Tampilan lama (bar EQ / jam idle / dashboard). Default: grid layout baru.
-    profile: Profile,
-    theme: Theme,
-    net_peak_half_life_secs: f64,
-    /// Matikan semua jalur audio/media: tanpa capture loopback, tanpa
-    /// watcher judul lagu, tanpa pembacaan volume master. Dipakai kalau
-    /// layar hanya untuk monitoring sistem (bukan visualizer musik).
-    no_audio: bool,
-    /// Base URL API InferRig (control plane llama.cpp) untuk panel
-    /// "AI INFERENCE" — `None` berarti panel dimatikan (`--no-inferrig`).
-    /// Default: `http://127.0.0.1:5577`.
-    inferrig_url: Option<String>,
-    /// Override manual rotasi wire untuk panel HID 0416:5302 (derajat
-    /// 0/90/180/270). `None` = pakai hasil tabel dari byte PM/SUB handshake.
-    hid_rotate: Option<u32>,
-}
-
-fn print_help() {
-    println!(
-        "Pemakaian: trofeo_lcd [OPSI]\n\
-         \n\
-         FPS pengiriman ke layar adaptif: turun ke --idle-fps saat tidak ada\n\
-         suara terdeteksi, naik ke --active-fps begitu ada suara lagi.\n\
-         \n\
-         --config <PATH>           Dashboard JSON configuration\n\
-         --profile <NAME>          grid (default), inference, classic\n\
-         --theme <NAME>            standard, terminal or monitor\n\
-         --audio / --no-audio      Override configured audio capture\n\
-         Opsi:\n\
-         \x20\x20--idle-fps <N>            FPS saat diam (default: {DEFAULT_IDLE_FPS})\n\
-         \x20\x20--active-fps <N>          FPS saat ada suara (default: {DEFAULT_ACTIVE_FPS})\n\
-         \x20\x20--silence-threshold <N>   Ambang puncak amplitude (0.0-1.0) untuk\n\
-         \x20\x20                          dianggap diam (default: {DEFAULT_SILENCE_THRESHOLD})\n\
-         \x20\x20--silence-timeout-ms <N>  Lama diam berturut-turut sebelum turun ke\n\
-         \x20\x20                          idle-fps, dalam milidetik (default: {DEFAULT_SILENCE_TIMEOUT_MS})\n\
-         \x20\x20--color <MODE>            Warna bar EQ: 'default' (gradien hijau->\n\
-         \x20\x20                          kuning->merah, ini nilai bawaan), atau warna\n\
-         \x20\x20                          custom satu warna tetap dalam format\n\
-         \x20\x20                          '#RRGGBB' atau 'R,G,B' (mis. '--color red',\n\
-         \x20\x20                          '--color #ff0000', atau '--color 255,0,0')\n\
-         \x20\x20--openrgb-device <NAMA>   Sinkronkan warna bar EQ dengan warna device\n\
-         \x20\x20                          OpenRGB yang namanya mengandung <NAMA> (cocok\n\
-         \x20\x20                          sebagian, tanpa peduli huruf besar/kecil; lihat\n\
-         \x20\x20                          nama persis di panel kiri aplikasi OpenRGB).\n\
-         \x20\x20                          Butuh OpenRGB berjalan + SDK Server aktif\n\
-         \x20\x20                          (Settings > SDK Server > Enable). Selama belum\n\
-         \x20\x20                          terhubung/device belum ketemu, dipakai --color\n\
-         \x20\x20                          (atau default) sebagai fallback. Ini POLLING\n\
-         \x20\x20                          (baca snapshot warna secara berkala), bukan\n\
-         \x20\x20                          mendaftarkan trofeo-lcd sebagai device OpenRGB —\n\
-         \x20\x20                          efek animasi di device sumber tidak ikut mulus.\n\
-         \x20\x20--openrgb-poll-ms <N>     Interval polling OpenRGB dalam ms\n\
-         \x20\x20                          (default: {DEFAULT_OPENRGB_POLL_MS})\n\
-         \x20\x20--no-deepcool              Matikan integrasi DeepCool (kirim data CPU ke\n\
-         \x20\x20                          display cooler/casing DeepCool lewat HID).\n\
-         \x20\x20                          Default: AKTIF.\n\
-         \x20\x20--deepcool-update-ms <N>   Interval kirim data ke display DeepCool, ms\n\
-         \x20\x20                          (100-2000; default: {DEFAULT_DEEPCOOL_UPDATE_MS})\n\
-         \x20\x20--hide-console            Sembunyikan jendela terminal begitu program\n\
-         \x20\x20                          mulai jalan. Cocok dipakai lewat shortcut/\n\
-         \x20\x20                          Task Scheduler saat login. Tidak menulis log\n\
-         \x20\x20                          ke file. Hanya berlaku di Windows.\n\
-         \x20\x20-k, --screenshot-key <KEY>  Global hotkey untuk menyimpan tangkapan layar\n\
-         \x20\x20                          frame LCD sebagai PNG ke Desktop\n\
-         \x20\x20                          (f1-f12 atau printscreen). Default: NONAKTIF.\n\
-         \x20\x20--background <PATH>      Gambar latar (PNG/BMP/JPEG). Disesuaikan\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20dengan ukuran layar (potong, bukan gepeng).\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Gambar yang terlalu detail ditolak:\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20JPEG-nya tidak muat dalam batas firmware.\n\
-         \x20\x20--background-dim <0-100>  Redupkan background saat dimuat agar teks\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20lebih terbaca (default: 15, nol biaya per frame).\n\
-         \x20\x20--rotate <DERAJAT>        Rotasi layar: 0, 90, 180, atau 270\n\
-         \x20\x20                          (default: 0 / tidak diputar).\n\
-         \x20\x20--classic                 Pakai tampilan lama (bar EQ / jam idle /\n\
-         \x20\x20                          dashboard). Default: grid layout baru.\n\
-         \x20\x20--no-audio                Matikan capture audio + panel musik (tanpa\n\
-         \x20\x20                          WASAPI/PulseAudio, tanpa now-playing).\n\
-         \x20\x20--inferrig-url <URL>      Base URL API InferRig untuk panel AI\n\
-         \x20\x20                          INFERENCE (default: http://127.0.0.1:5577).\n\
-         \x20\x20--no-inferrig             Matikan panel AI INFERENCE (InferRig).\n\
-         \x20\x20--hid-rotate <DERAJAT>    Override rotasi wire panel HID 0416:5302\n\
-         \x20\x20                          (0/90/180/270; default: dari handshake).\n\
-         \x20\x20-h, --help                Tampilkan bantuan ini"
-    );
-}
-
-/// Nama warna umum yang bisa dipakai langsung tanpa perlu tahu kode hex/RGB.
-fn named_color(name: &str) -> Option<(u8, u8, u8)> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "red" | "merah" => (0xFF, 0x00, 0x00),
-        "green" | "hijau" => (0x00, 0xFF, 0x00),
-        "blue" | "biru" => (0x00, 0x00, 0xFF),
-        "yellow" | "kuning" => (0xFF, 0xFF, 0x00),
-        "cyan" => (0x00, 0xFF, 0xFF),
-        "magenta" | "pink" => (0xFF, 0x00, 0xFF),
-        "white" | "putih" => (0xFF, 0xFF, 0xFF),
-        "orange" | "oranye" => (0xFF, 0xA5, 0x00),
-        "purple" | "ungu" => (0x80, 0x00, 0x80),
-        _ => return None,
-    })
-}
-
-/// Parse argumen `--color`: `"default"`, nama warna umum (`"red"`, `"merah"`,
-/// dst.), `"#RRGGBB"`, atau `"R,G,B"`.
-fn parse_color(raw: &str) -> anyhow::Result<ColorMode> {
-    let raw = raw.trim();
-
-    if raw.eq_ignore_ascii_case("default") {
-        return Ok(ColorMode::Default);
-    }
-
-    if let Some((r, g, b)) = named_color(raw) {
-        return Ok(ColorMode::Custom(r, g, b));
-    }
-
-    if let Some(hex) = raw.strip_prefix('#') {
-        if hex.len() == 6 && hex.is_ascii() {
-            let parse_byte = |s: &str| {
-                u8::from_str_radix(s, 16)
-                    .map_err(|_| anyhow::anyhow!("--color: '{raw}' bukan hex RGB yang valid"))
-            };
-            let r = parse_byte(&hex[0..2])?;
-            let g = parse_byte(&hex[2..4])?;
-            let b = parse_byte(&hex[4..6])?;
-            return Ok(ColorMode::Custom(r, g, b));
-        }
-        anyhow::bail!("--color: '{raw}' harus berformat '#RRGGBB' (6 digit hex)");
-    }
-
-    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-    if parts.len() == 3 {
-        let parse_component = |s: &str| {
-            s.parse::<u8>()
-                .map_err(|_| anyhow::anyhow!("--color: '{raw}' bukan format 'R,G,B' yang valid (tiap komponen 0-255)"))
-        };
-        let r = parse_component(parts[0])?;
-        let g = parse_component(parts[1])?;
-        let b = parse_component(parts[2])?;
-        return Ok(ColorMode::Custom(r, g, b));
-    }
-
-    anyhow::bail!(
-        "--color: '{raw}' tidak dikenali (pakai 'default', nama warna seperti 'red', \
-         '#RRGGBB', atau 'R,G,B')"
-    );
-}
-
-/// Parse argumen command-line, isi nilai default kalau tidak diberikan.
-fn parse_args() -> anyhow::Result<Config> {
-    parse_args_from(std::env::args().skip(1))
-}
-
-fn parse_args_from(mut args: impl Iterator<Item = String>) -> anyhow::Result<Config> {
-    let mut config_path = None;
-    let mut theme = None;
-    let mut idle_fps = None;
-    let mut active_fps = None;
-    let mut silence_threshold = DEFAULT_SILENCE_THRESHOLD;
-    let mut silence_timeout_ms = DEFAULT_SILENCE_TIMEOUT_MS;
-    let mut color_mode = ColorMode::Default;
-    let mut openrgb_device: Option<String> = None;
-    let mut background_path: Option<String> = None;
-    let mut background_dim: u8 = DEFAULT_BACKGROUND_DIM;
-    let mut openrgb_poll_ms = DEFAULT_OPENRGB_POLL_MS;
-    let mut hide_console = false;
-    let mut deepcool_enabled = true;
-    let mut deepcool_update_ms = DEFAULT_DEEPCOOL_UPDATE_MS;
-    let mut screenshot_key: Option<(u32, String)> = None;
-    let mut rotation = Rotation::Deg0;
-    let mut profile = None;
-    let mut audio = None;
-    let mut inferrig_url = None;
-    let mut inferrig_enabled = true;
-    let mut hid_rotate: Option<u32> = None;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--idle-fps" => idle_fps = Some(next_f32(&mut args, "--idle-fps")?),
-            "--active-fps" => active_fps = Some(next_f32(&mut args, "--active-fps")?),
-            "--silence-threshold" => {
-                silence_threshold = next_f32(&mut args, "--silence-threshold")?
-            }
-            "--silence-timeout-ms" => {
-                silence_timeout_ms = next_u64(&mut args, "--silence-timeout-ms")?
-            }
-            "--color" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--color butuh satu nilai setelahnya"))?;
-                color_mode = parse_color(&raw)?;
-            }
-            "--openrgb-device" => {
-                let raw = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--openrgb-device butuh satu nilai setelahnya")
-                })?;
-                if raw.trim().is_empty() {
-                    anyhow::bail!("--openrgb-device tidak boleh kosong");
-                }
-                openrgb_device = Some(raw);
-            }
-            "--openrgb-poll-ms" => {
-                openrgb_poll_ms = next_u64(&mut args, "--openrgb-poll-ms")?;
-            }
-            "--no-deepcool" => deepcool_enabled = false,
-            "--deepcool-update-ms" => {
-                deepcool_update_ms = next_u64(&mut args, "--deepcool-update-ms")?;
-            }
-            "--hide-console" => hide_console = true,
-            "-k" | "--screenshot-key" => {
-                let raw = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--screenshot-key butuh nama tombol (f1-f12, printscreen)")
-                })?;
-                screenshot_key = Some((hotkey::parse_key_name(&raw)?, raw.trim().to_ascii_lowercase()));
-            }
-            "--background-dim" => {
-                let raw = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--background-dim butuh nilai 0-100 setelahnya")
-                })?;
-                let v: u32 = raw.trim().parse().map_err(|_| {
-                    anyhow::anyhow!("--background-dim: '{raw}' bukan angka")
-                })?;
-                if v > 100 {
-                    anyhow::bail!("--background-dim harus 0-100");
-                }
-                background_dim = v as u8;
-            }
-            "--background" => {
-                let raw = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--background butuh path gambar setelahnya")
-                })?;
-                if raw.trim().is_empty() {
-                    anyhow::bail!("--background tidak boleh kosong");
-                }
-                background_path = Some(raw);
-            }
-            "--rotate" => {
-                let raw = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--rotate butuh satu nilai derajat setelahnya (0, 90, 180, 270)")
-                })?;
-                let deg: u32 = raw.parse().map_err(|_| {
-                    anyhow::anyhow!("--rotate: '{raw}' bukan angka yang valid")
-                })?;
-                rotation = parse_rotation(deg)?;
-            }
-            "--config" => {
-                config_path =
-                    Some(std::path::PathBuf::from(args.next().ok_or_else(|| {
-                        anyhow::anyhow!("--config requires a path")
-                    })?))
-            }
-            "--profile" => {
-                profile = Some(match args.next().as_deref() {
-                    Some("grid") => Profile::Grid,
-                    Some("classic") => Profile::Classic,
-                    Some("inference") => Profile::Inference,
-                    _ => anyhow::bail!("--profile requires grid, inference or classic"),
-                })
-            }
-            "--theme" => {
-                theme = Some(match args.next().as_deref() {
-                    Some("standard") => Theme::Standard,
-                    Some("terminal") => Theme::Terminal,
-                    Some("monitor") => Theme::Monitor,
-                    _ => anyhow::bail!("--theme requires standard, terminal or monitor"),
-                })
-            }
-            "--classic" => profile = Some(Profile::Classic),
-            "--audio" => audio = Some(true),
-            "--no-audio" => audio = Some(false),
-            "--no-inferrig" => inferrig_enabled = false,
-            "--inferrig-url" => {
-                let raw = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--inferrig-url butuh satu nilai setelahnya")
-                })?;
-                if raw.trim().is_empty() {
-                    anyhow::bail!("--inferrig-url tidak boleh kosong");
-                }
-                inferrig_url = Some(raw);
-            }
-            "--hid-rotate" => {
-                let raw = args.next().ok_or_else(|| {
-                    anyhow::anyhow!("--hid-rotate butuh satu nilai derajat setelahnya (0, 90, 180, 270)")
-                })?;
-                let deg: u32 = raw.parse().map_err(|_| {
-                    anyhow::anyhow!("--hid-rotate: '{raw}' bukan angka yang valid")
-                })?;
-                if !matches!(deg, 0 | 90 | 180 | 270) {
-                    anyhow::bail!("--hid-rotate harus 0, 90, 180, atau 270");
-                }
-                hid_rotate = Some(deg);
-            }
-            "-h" | "--help" => {
-                print_help();
-                std::process::exit(0);
-            }
-            other => {
-                anyhow::bail!("argumen tidak dikenal: '{other}' (pakai --help untuk daftar opsi)");
-            }
-        }
-    }
-
-    let file = settings::load(config_path.as_deref())?;
-    let theme = theme.or(file.theme);
-    let profile = profile.or(file.profile).unwrap_or(if theme == Some(Theme::Monitor) {
-        Profile::Inference
-    } else {
-        Profile::default()
-    });
-    let inference = profile == Profile::Inference;
-    let theme = theme.unwrap_or(if inference {
-        Theme::Terminal
-    } else {
-        Theme::Standard
-    });
-    let no_audio = !audio.or(file.audio).unwrap_or(!inference);
-    let idle_fps =
-        idle_fps
-            .or(file.idle_fps)
-            .unwrap_or(if inference { 3.0 } else { DEFAULT_IDLE_FPS });
-    let active_fps = active_fps.or(file.active_fps).unwrap_or(DEFAULT_ACTIVE_FPS);
-    let inferrig_url = if inference && inferrig_enabled {
-        Some(inferrig::base_url(
-            inferrig_url
-                .or(file.inferrig_url)
-                .as_deref()
-                .unwrap_or("http://127.0.0.1:5577"),
-        )?)
-    } else {
-        None
-    };
-    let net_peak_half_life_secs =
-        file.net_peak_half_life_secs
-            .unwrap_or(if inference { 2.0 } else { 0.0 });
-    if !net_peak_half_life_secs.is_finite() || net_peak_half_life_secs < 0.0 {
-        anyhow::bail!("net_peak_half_life_secs must be finite and nonnegative");
-    }
-    if [idle_fps, active_fps].iter().any(|fps| {
-        !fps.is_finite() || *fps <= 0.0 || Duration::try_from_secs_f32(1.0 / fps).is_err()
-    }) {
-        anyhow::bail!("--idle-fps dan --active-fps harus berupa angka > 0");
-    }
-    if openrgb_poll_ms == 0 {
-        anyhow::bail!("--openrgb-poll-ms harus > 0");
-    }
-    if deepcool_update_ms == 0 {
-        anyhow::bail!("--deepcool-update-ms harus > 0");
-    }
-
-    Ok(Config {
-        idle_fps,
-        active_fps,
-        silence_threshold,
-        silence_timeout: Duration::from_millis(silence_timeout_ms),
-        color_mode,
-        openrgb_device,
-        openrgb_poll_ms,
-        background: background_path.map(std::path::PathBuf::from),
-        background_dim,
-        hide_console,
-        deepcool_enabled,
-        deepcool_update_ms,
-        screenshot_key,
-        rotation,
-        profile,
-        theme,
-        net_peak_half_life_secs,
-        no_audio,
-        inferrig_url,
-        hid_rotate,
-    })
-}
-
-/// Sembunyikan jendela terminal (`FreeConsole`) — jendela hilang, tapi
+/// Sembunyikan jendela konsol (`FreeConsole`) — jendela hilang, tapi
 /// `stdout`/`stderr` TIDAK dialihkan ke file log (tidak ada file yang
 /// ditulis). HARUS dipanggil sebelum `println!`/`eprintln!` pertama kali
 /// dipakai di program ini, supaya Rust belum sempat "menghafal" handle
@@ -633,27 +196,9 @@ fn hide_console_window() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn next_f32(args: &mut impl Iterator<Item = String>, flag: &str) -> anyhow::Result<f32> {
-    let raw = args
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("{flag} butuh satu nilai angka setelahnya"))?;
-    raw.parse::<f32>()
-        .map_err(|_| anyhow::anyhow!("{flag}: '{raw}' bukan angka yang valid"))
-}
-
-fn next_u64(args: &mut impl Iterator<Item = String>, flag: &str) -> anyhow::Result<u64> {
-    let raw = args
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("{flag} butuh satu nilai angka setelahnya"))?;
-    raw.parse::<u64>()
-        .map_err(|_| anyhow::anyhow!("{flag}: '{raw}' bukan angka bulat yang valid"))
-}
-
-/// Deteksi "diam": puncak amplitude time-domain (`|sample|` maksimum di
-/// window ini) di bawah `threshold`. Dihitung dari sample mentah (bukan hasil
-/// FFT), jadi tidak tergantung skala windowing/normalisasi bar EQ.
+#[cfg(test)]
 fn is_silent(samples: &[f32], threshold: f32) -> bool {
-    samples.iter().fold(0f32, |acc, &s| acc.max(s.abs())) < threshold
+    !samples.iter().any(|&s| audio::audible(s, threshold))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -667,22 +212,23 @@ fn main() -> anyhow::Result<()> {
     }
     #[cfg(not(windows))]
     if config.hide_console {
-        eprintln!(
-            "PERINGATAN: --hide-console cuma berlaku di Windows, diabaikan di build ini."
-        );
+        eprintln!("PERINGATAN: --hide-console cuma berlaku di Windows, diabaikan di build ini.");
     }
 
     println!(
-        "Profile {:?}, theme {:?}, audio {}, idle/active FPS {}/{}",
-        config.profile,
+        "View {}, palette {:?}, audio {}, idle/active FPS {}/{}",
+        config.view.name(),
         config.theme,
         if config.no_audio { "off" } else { "on" },
         config.idle_fps,
         config.active_fps
     );
-    let screen = Screen::open(config.hid_rotate)?;
+    let mut screen = Screen::open(config.hid_rotate)?;
     let resolution = screen.resolution();
-    println!("Resolusi framebuffer: {}x{}", resolution.width, resolution.height);
+    println!(
+        "Resolusi framebuffer: {}x{}",
+        resolution.width, resolution.height
+    );
     println!(
         "FPS: idle={:.1} aktif={:.1} (silence-threshold={} timeout={}ms)",
         config.idle_fps,
@@ -700,47 +246,48 @@ fn main() -> anyhow::Result<()> {
     // Kalau --openrgb-device diberikan, warna di atas cuma dipakai sebagai
     // FALLBACK selama poller ini belum berhasil connect+baca warna pertama
     // kali (lihat src/openrgb_sync.rs untuk detail & batasannya).
-    let openrgb_color: Option<openrgb_sync::SharedColor> = config.openrgb_device.as_ref().map(|d| {
-        println!(
-            "OpenRGB: sinkron aktif, cari device mengandung '{d}' (poll tiap {}ms)",
-            config.openrgb_poll_ms
-        );
-        openrgb_sync::spawn(d.clone(), Duration::from_millis(config.openrgb_poll_ms))
-    });
+    let openrgb_color: Option<openrgb_sync::SharedColor> =
+        config.openrgb_device.as_ref().map(|d| {
+            println!(
+                "OpenRGB: sinkron aktif, cari device mengandung '{d}' (poll tiap {}ms)",
+                config.openrgb_poll_ms
+            );
+            openrgb_sync::spawn(d.clone(), Duration::from_millis(config.openrgb_poll_ms))
+        });
 
-    // Sensor suhu + power CPU (AMD Zen1-Zen4 only) — PawnIO di Windows,
-    // sysfs hwmon (k10temp/amd_energy atau zenpower) di Linux.
-    // Graceful: kalau driver tidak ada / CPU tidak didukung, warning di stderr
-    // dan lanjut — data ditampilkan sebagai N/A.
-    // Dibungkus `Arc<Mutex<_>>` karena di-share dengan thread integrasi
-    // DeepCool (biar dua layar pakai satu instance sensor / satu handle
-    // PawnIO — bukan buka dua).
-    let cpu_sensor = Arc::new(Mutex::new(cpu_sensor::CpuSensor::new()));
-    // Baseline energy counter sebelum loop dimulai — buat snapshot pertama
-    // power draw di iterasi sysinfo refresh pertama (lihat bagian loop).
-    let mut last_cpu_energy = cpu_sensor.lock().expect("cpu_sensor lock").sample_energy();
-
-    // Integrasi DeepCool Digital: kirim suhu/usage/power/frekuensi CPU ke
-    // display cooler/casing DeepCool lewat HID, dijalankan di thread
-    // background. Kalau device tidak ketemu, thread cuma retry tiap beberapa
-    // detik tanpa mengganggu loop utama.
-    if config.deepcool_enabled {
-        println!(
-            "DeepCool: aktif, interval {}ms (matikan dengan --no-deepcool)",
-            config.deepcool_update_ms
-        );
-        deepcool::spawn(
-            Arc::clone(&cpu_sensor),
-            deepcool::Options {
-                update_ms: config.deepcool_update_ms,
-            },
-        );
-    }
-
-    // Pembaca frekuensi CPU real-time (PDH di Windows, sysfs cpufreq di
-    // Linux) — lihat cpu_freq.rs. Graceful: kalau gagal, baris info / panel
-    // CPU menampilkan N/A.
-    let cpu_freq = (config.profile != Profile::Inference).then(cpu_freq::CpuFreq::new);
+    let local = config.view.local();
+    let show_media = !config.no_audio && config.view.multimedia();
+    let show_peak =
+        matches!(config.view, View::InferenceLocal(_)) && config.net_peak_half_life_secs > 0.;
+    let sensors = if local || config.deepcool_enabled {
+        let cpu = Arc::new(Mutex::new(cpu_sensor::CpuSensor::new()));
+        let feed = local
+            .then(|| {
+                sensors::spawn(
+                    cpu.clone(),
+                    config.view.multimedia(),
+                    show_media,
+                    if show_peak {
+                        config.net_peak_half_life_secs
+                    } else {
+                        0.
+                    },
+                )
+            })
+            .transpose()?;
+        if config.deepcool_enabled {
+            deepcool::spawn(
+                cpu,
+                feed.clone(),
+                deepcool::Options {
+                    update_ms: config.deepcool_update_ms,
+                },
+            );
+        }
+        feed
+    } else {
+        None
+    };
 
     // Hotkey tangkapan layar LCD (global, default NONAKTIF — aktif hanya
     // kalau argumen --screenshot-key diberikan). Frame yang disimpan adalah
@@ -759,26 +306,23 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Sensor GPU AMD (suhu Edge, ASIC power, fan RPM) via ADL PMLog.
-    // Graceful: kalau driver tidak ada / GPU bukan AMD, warning dan lanjut (N/A).
-    let gpu_amd = gpu_amd::GpuAmdSensor::new();
-    let mut latest_gpu_data = gpu_amd::GpuAmdData::default();
-
-    let audio_ring = (!config.no_audio).then(audio::spawn_capture).transpose()?;
-    let show_media = !config.no_audio && config.profile != Profile::Inference;
+    let audio_ring = (!config.no_audio)
+        .then(|| audio::spawn_capture(config.silence_threshold))
+        .transpose()?;
 
     // Background dimuat SEKALI di sini: decode + cover-crop + pencarian
     // quality JPEG_relative mahal (~1 detik), tidak boleh diulang tiap frame.
-    let background = match config.background.as_deref() {
+    let background = match config.background.as_deref().filter(|_| local) {
         None => None,
         Some(path) => {
             let portrait_res = Resolution::new(resolution.height, resolution.width);
             match background::load(path, resolution, portrait_res, config.background_dim) {
                 Ok(bg) => {
                     println!(
-                        "Background: {} (quality JPEG {}, muat dalam batas firmware)",
+                        "Background: {} (JPEG quality {}, dim {}%)",
                         bg.source(),
-                        bg.quality()
+                        bg.quality(),
+                        bg.dim_percent()
                     );
                     Some(bg)
                 }
@@ -793,28 +337,15 @@ fn main() -> anyhow::Result<()> {
     };
     // Quality 75 adalah default untuk layar polos; kalau ada background, pakai
     // quality yang sudah diverifikasi muat oleh `background::load`.
-    let jpeg_quality = background.as_ref().map_or(75, background::Background::quality);
+    let jpeg_quality = background
+        .as_ref()
+        .map_or(75, background::Background::quality);
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     println!(
         "PERINGATAN: platform ini tidak punya jalur loopback audio, jadi bar EQ \
          memakai sumber sintetis (bukan audio asli) — lihat src/audio.rs."
     );
 
-    // Monitor tambahan: GPU usage, network+disk IO, volume, judul lagu/media.
-    // Kalau salah satu gagal diinisialisasi (mis. GPU Engine counter tidak
-    // tersedia di sistem ini), program tetap jalan — baris info itu saja yang
-    // menampilkan "N/A", bukan program keluar.
-    let mut gpu_monitor = gpu::GpuMonitor::new().ok();
-    if gpu_monitor.is_none() {
-        eprintln!("PERINGATAN: GPU usage tidak tersedia di sistem ini, baris info akan menampilkan N/A.");
-    }
-    let mut netdisk_monitor = netdisk::NetDiskMonitor::new(config.profile != Profile::Inference);
-    let audio_endpoint = show_media
-        .then(media::AudioMonitor::new)
-        .and_then(Result::ok);
-    if show_media && audio_endpoint.is_none() {
-        eprintln!("Volume unavailable");
-    }
     let now_playing = show_media
         .then(media::spawn_now_playing_watcher)
         .transpose()?;
@@ -823,34 +354,11 @@ fn main() -> anyhow::Result<()> {
     // dengan judul lagu yang juga sedang scroll.
     let mut date_marquee = Marquee::new();
 
-    // Panel AI INFERENCE: polling status + telemetry InferRig (control plane
-    // llama.cpp) di thread background — kalau servernya mati, panel cuma
-    // menampilkan OFFLINE, program tetap jalan.
-    let monitor = config
-        .inferrig_url
-        .as_ref()
-        .filter(|_| config.theme == Theme::Monitor)
-        .map(|url| inferrig::spawn_poll(url.clone(), monitor::poll))
-        .transpose()?;
     let inferrig_state = config
-        .inferrig_url
-        .clone()
-        .filter(|_| monitor.is_none())
-        .map(|url| inferrig::spawn_poll(url, inferrig::poll))
+        .view
+        .url()
+        .map(|u| inferrig::spawn_poll(u.to_owned()))
         .transpose()?;
-    let mut latest_gpu_percent: Option<f32> = None;
-    let mut latest_net_kb = (0.0f64, 0.0f64);
-    let mut net_peak_kb = (0.0f64, 0.0f64);
-    let show_peak = config.profile == Profile::Inference && config.net_peak_half_life_secs > 0.0;
-    let mut latest_disk_mb = (0.0f64, 0.0f64); // (read, write)
-    let mut latest_volume: Option<(f32, bool)> = None; // (percent, muted)
-    let mut latest_cpu_temp: Option<f32> = None; // °C
-    let mut latest_cpu_power: Option<f32> = None; // Watt
-    let mut latest_cpu_mhz: Option<u32> = None; // frekuensi real-time
-
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    let mut last_sysinfo_refresh = Instant::now();
 
     let spectrum = show_media.then(|| {
         (
@@ -863,9 +371,7 @@ fn main() -> anyhow::Result<()> {
     let mut bar_heights = vec![0f32; NUM_BARS];
     let mut running_max: f32 = 1e-6;
 
-    let mut fb = Framebuffer::new(resolution);
-    let mut portrait_buffer = is_portrait(config.rotation)
-        .then(|| Framebuffer::new(Resolution::new(resolution.height, resolution.width)));
+    let mut fb = Framebuffer::try_new(config.rotation.canvas(resolution))?;
 
     // Kapan terakhir kali ada suara (bukan diam) terdeteksi. Diinisialisasi
     // ke "baru saja" supaya program mulai di `active_fps` (grace period
@@ -880,15 +386,10 @@ fn main() -> anyhow::Result<()> {
     loop {
         let frame_start = Instant::now();
 
-        // Hotkey tangkapan layar (global — aktif walau jendela tidak fokus).
-        // `fb` masih berisi frame tayangan terakhir, jadi hasilnya sama persis
-        // dengan apa yang tampil di layar LCD.
+        // Save the last logical canvas before device-specific rotation.
         if let Some(h) = &snap_hotkey {
             if hotkey::triggered(h.id) && last_snap.elapsed() >= Duration::from_millis(500) {
-                match png_save::save(&fb, "trofeo_lcd") {
-                    Ok(p) => println!("Tangkapan layar disimpan: {}", p.display()),
-                    Err(e) => eprintln!("Gagal menyimpan tangkapan layar: {e}"),
-                }
+                png_save::save_async(&fb, "trofeo_lcd");
                 last_snap = Instant::now();
             }
         }
@@ -897,21 +398,20 @@ fn main() -> anyhow::Result<()> {
         let samples = audio_ring
             .as_ref()
             .map(|ring| audio::take_latest(ring, FFT_SIZE));
-        if samples
-            .as_ref()
-            .is_some_and(|s| !is_silent(s, config.silence_threshold))
-        {
-            last_sound = Instant::now();
+        let detected = samples.as_ref().and_then(|(_, at)| *at);
+        if let Some(at) = detected {
+            last_sound = at;
         }
-        let is_idle = audio_ring.is_none() || last_sound.elapsed() >= config.silence_timeout;
+        let is_idle = audio_ring.is_none()
+            || (detected.is_none() && last_sound.elapsed() >= config.silence_timeout);
         let target_fps = if is_idle {
             config.idle_fps
         } else {
             config.active_fps
         };
-        let target_frame_time = Duration::from_secs_f32(1.0 / target_fps);
+        let target_frame_time = trofeo_lcd::frame_interval(target_fps)?;
 
-        if let (Some(samples), Some((fft, hann, bar_bins))) = (&samples, &spectrum) {
+        if let (Some((samples, _)), Some((fft, hann, bar_bins))) = (&samples, &spectrum) {
             let bars = compute_bars(samples, hann, fft.as_ref(), bar_bins, &mut running_max);
             for (h, &target) in bar_heights.iter_mut().zip(bars.iter()) {
                 if target > *h {
@@ -922,63 +422,16 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        // 2) Refresh info sistem secukupnya saja (bukan tiap frame).
-        // Catatan: `System::uptime()` TIDAK ikut aturan ini — itu panggilan
-        // statis yang cuma baca counter OS (bukan snapshot proses/CPU/RAM
-        // yang mahal), jadi aman dipanggil tiap frame di `draw_status_line`.
-        if monitor.is_none() && last_sysinfo_refresh.elapsed() >= SYSINFO_REFRESH_INTERVAL {
-            // Ukur delta waktu sebelum reset — dipakai untuk hitung power Watt.
-            let sysinfo_delta_ms = last_sysinfo_refresh.elapsed().as_millis() as u64;
-
-            sys.refresh_cpu();
-            sys.refresh_memory();
-            last_sysinfo_refresh = Instant::now();
-
-            if let Some(gpu) = gpu_monitor.as_mut() {
-                latest_gpu_percent = gpu.sample().ok();
-            }
-            let (down, up, read, write) = netdisk_monitor.sample();
-            latest_net_kb = (down, up);
-            if show_peak {
-                let decay =
-                    0.5_f64.powf(sysinfo_delta_ms as f64 / 1000.0 / config.net_peak_half_life_secs);
-                net_peak_kb = (
-                    down.max(net_peak_kb.0 * decay),
-                    up.max(net_peak_kb.1 * decay),
-                );
-            }
-            latest_disk_mb = (read, write);
-            if let Some(audio_ep) = audio_endpoint.as_ref() {
-                latest_volume = audio_ep.sample().ok();
-            }
-
-            // Suhu + power CPU (hanya AMD Zen1-Zen4, lihat cpu_sensor.rs).
-            let sensor = cpu_sensor.lock().expect("cpu_sensor lock");
-            latest_cpu_temp = sensor.get_temp_c();
-            latest_cpu_power =
-                sensor.calc_power_watts(last_cpu_energy, sysinfo_delta_ms);
-            last_cpu_energy = sensor.sample_energy();
-            drop(sensor);
-
-            // Frekuensi CPU real-time (lihat cpu_freq.rs).
-            latest_cpu_mhz = cpu_freq.as_ref().and_then(|reader| reader.sample_mhz());
-
-            // Sensor GPU AMD: suhu Edge, ASIC power, fan RPM via ADL PMLog.
-            latest_gpu_data = gpu_amd.sample();
-        }
-        // Deteksi mode "lagi ngegame": GPU usage > 50%. Dipakai buat dua hal:
-        // ganti isi "NOW PLAYING" jadi nama exe foreground, DAN ganti area
-        // bar EQ/jam jadi dashboard performa (lihat draw_game_dashboard).
-        let gaming_mode = latest_gpu_percent.is_some_and(|p| p > 50.0);
-
-        // Judul "NOW PLAYING" biasanya lagu/media yang diputar, TAPI kalau GPU
-        // usage lagi tinggi (indikasi lagi main game), diganti nama program
-        // .exe yang sedang jadi foreground window (mis. nama game itu
-        // sendiri) — lebih berguna daripada judul lagu background saat main.
-        let now_playing_title = now_playing.as_ref().and_then(|media| {
-            let foreground = gaming_mode.then(foreground::foreground_exe_name).flatten();
-            foreground.or_else(|| media.lock().ok().and_then(|title| title.clone()))
-        });
+        let snapshot = sensors
+            .as_ref()
+            .map(sensors::Feed::latest)
+            .unwrap_or_default();
+        let readings = snapshot.readings;
+        let gaming_mode = snapshot.high_load;
+        let now_playing_title = snapshot
+            .foreground
+            .or_else(|| now_playing.as_ref()?.lock().ok()?.clone());
+        let now = Local::now();
 
         // 3) Gambar (pakai kembali framebuffer yang sama, cuma di-clear).
         // Saat lagi diam (idle) bar EQ nggak ada gunanya digambar rata
@@ -997,42 +450,19 @@ fn main() -> anyhow::Result<()> {
             None => config.color_mode,
         };
 
-        let canvas = portrait_buffer.as_mut().unwrap_or(&mut fb);
-        if monitor.is_none() {
+        let canvas = &mut fb;
+        if local {
             apply_background(canvas, background.as_ref(), is_portrait(config.rotation));
         }
         let palette = Palette::new(config.theme, color_mode);
-        let readings = Readings {
-            sys: &sys,
-            gpu: &latest_gpu_data,
-            gpu_percent: latest_gpu_percent,
-            cpu_temp: latest_cpu_temp,
-            cpu_power: latest_cpu_power,
-            cpu_mhz: latest_cpu_mhz,
-            net: if show_peak {
-                net_peak_kb
-            } else {
-                latest_net_kb
-            },
-            disk: latest_disk_mb,
-            volume: latest_volume,
-        };
-        match (config.profile, &monitor) {
-            (Profile::Classic, _) => {
+        let ai = inferrig_state.as_ref().map(|state| state.latest());
+        match &config.view {
+            View::Classic => {
                 if gaming_mode {
-                    draw_game_dashboard(
-                        canvas,
-                        &sys,
-                        latest_gpu_percent,
-                        &latest_gpu_data,
-                        latest_cpu_temp,
-                        latest_cpu_power,
-                        latest_cpu_mhz,
-                        palette,
-                        config.rotation,
-                    );
+                    draw_game_dashboard(canvas, &readings, palette, config.rotation);
                 } else if is_idle {
                     draw_idle_clock(
+                        now,
                         canvas,
                         palette.clock(color_mode),
                         config.rotation,
@@ -1044,22 +474,16 @@ fn main() -> anyhow::Result<()> {
                 }
                 draw_status_lines(
                     canvas,
-                    &sys,
+                    &readings,
+                    now,
                     background.as_ref(),
-                    latest_gpu_percent,
-                    &latest_gpu_data,
-                    latest_net_kb,
-                    latest_disk_mb,
-                    latest_volume,
-                    latest_cpu_temp,
-                    latest_cpu_power,
-                    latest_cpu_mhz,
                     now_playing_title.as_deref(),
                     &mut now_playing_marquee,
                     config.rotation,
                 );
             }
-            (Profile::Grid, _) => grid::draw(
+            View::Grid => grid::draw(
+                now,
                 canvas,
                 &readings,
                 now_playing_title.as_deref(),
@@ -1069,41 +493,28 @@ fn main() -> anyhow::Result<()> {
                 config.rotation,
                 &bar_heights,
             ),
-            (Profile::Inference, Some(state)) => {
-                let board = state.lock().unwrap().clone();
+            View::Monitor(_) => {
                 monitor::draw(
                     canvas,
-                    board.as_deref(),
-                    chrono::Utc::now(),
+                    ai.as_deref(),
+                    now.to_utc(),
                     &mut now_playing_marquee,
                     color_mode,
                 );
             }
-            (Profile::Inference, None) => {
-                let ai = inferrig_state
-                    .as_ref()
-                    .map(|shared| shared.lock().unwrap().clone());
+            View::InferenceLocal(_) => {
                 draw_inference(
                     canvas,
                     &readings,
                     show_peak,
-                    ai.as_ref(),
+                    ai.as_deref(),
                     &mut now_playing_marquee,
                     palette,
                     config.rotation,
                 );
             }
         }
-        if let Some(canvas) = &portrait_buffer {
-            fb = match config.rotation {
-                Rotation::Deg90 => canvas.rotated_270(),
-                Rotation::Deg270 => canvas.rotated_90(),
-                _ => unreachable!(),
-            };
-        }
-
-        // 4) Kirim ke layar.
-        screen.send_framebuffer(&fb, jpeg_quality, config.rotation)?;
+        screen.present(&fb, jpeg_quality, config.rotation)?;
 
         // 5) Atur kecepatan biar mendekati `target_fps` saat ini (idle atau
         // aktif — bisa beda tiap iterasi), tanpa memaksa kalau memang lebih
@@ -1194,53 +605,6 @@ fn compute_bars(
     bars
 }
 
-fn draw_bars(fb: &mut Framebuffer, heights: &[f32], color_mode: ColorMode, rotation: Rotation) {
-    let width = fb.width();
-    let height = fb.height();
-
-    if is_portrait(rotation) {
-        let top_margin = 80u32;
-        let bottom_margin = 10u32;
-        let area_height = height.saturating_sub(top_margin + bottom_margin);
-        let area_top = top_margin;
-
-        let gap = 2u32;
-        let total_gap = gap * (heights.len() as u32 + 1);
-        let bar_width = (width.saturating_sub(total_gap)) / heights.len() as u32;
-
-        let mut x = gap;
-        for &h in heights {
-            let bar_h = (area_height as f32 * h).round() as u32;
-            let y = area_top + (area_height - bar_h);
-
-            let (r, g, b) = level_color(h, color_mode);
-            fb.fill_rect(x, y, bar_width, bar_h, r, g, b);
-
-            x += bar_width + gap;
-        }
-    } else {
-        let top_margin = 100u32;
-        let bottom_margin = 10u32;
-        let area_height = height.saturating_sub(top_margin + bottom_margin);
-        let area_top = top_margin;
-
-        let gap = 3u32;
-        let total_gap = gap * (heights.len() as u32 + 1);
-        let bar_width = (width.saturating_sub(total_gap)) / heights.len() as u32;
-
-        let mut x = gap;
-        for &h in heights {
-            let bar_h = (area_height as f32 * h).round() as u32;
-            let y = area_top + (area_height - bar_h);
-
-            let (r, g, b) = level_color(h, color_mode);
-            fb.fill_rect(x, y, bar_width, bar_h, r, g, b);
-
-            x += bar_width + gap;
-        }
-    }
-}
-
 /// Warna bar berdasarkan level (0.0-1.0) & `color_mode`:
 /// - `Default`: gradien hijau (pelan) -> kuning -> merah (keras), seperti semula.
 /// - `Custom(r, g, b)`: satu warna tetap, tapi kecerahannya tetap diskalakan
@@ -1252,11 +616,7 @@ fn level_color(level: f32, color_mode: ColorMode) -> (u8, u8, u8) {
         ColorMode::Default => {
             if level < 0.6 {
                 let t = level / 0.6;
-                (
-                    (0x20 as f32 + t * (0xE0 - 0x20) as f32) as u8,
-                    0xE0,
-                    0x30,
-                )
+                ((0x20 as f32 + t * (0xE0 - 0x20) as f32) as u8, 0xE0, 0x30)
             } else {
                 let t = (level - 0.6) / 0.4;
                 (0xE0, (0xE0 as f32 * (1.0 - t)) as u8, 0x30)
@@ -1274,213 +634,19 @@ fn level_color(level: f32, color_mode: ColorMode) -> (u8, u8, u8) {
     }
 }
 
-/// Dashboard grid: 4 kotak (FPS, GPU, CPU, RAM) sejajar — pengganti bar EQ/jam
-/// saat `gaming_mode` aktif (GPU usage > 50%, lihat main loop). Baris info
-/// kecil (`draw_status_lines`) tetap tampil terpisah di atas seperti biasa.
-///
-/// Tiap kotak: label kecil di atas, angka besar di tengah, detail kecil di
-/// bawah. Dipilih dari 3 opsi tampilan yang diajukan (angka besar+gauge,
-/// grafik history, dashboard grid) — user pilih grid.
-fn draw_game_dashboard(
-    fb: &mut Framebuffer,
-    sys: &System,
-    gpu_percent: Option<f32>,
-    gpu_data: &gpu_amd::GpuAmdData,
-    cpu_temp: Option<f32>,
-    cpu_power: Option<f32>,
-    cpu_mhz: Option<u32>,
-    palette: Palette,
-    rotation: Rotation,
-) {
-    let width = fb.width();
-    let height = fb.height();
-
-    let top_margin = 100u32;
-    let bottom_margin = 10u32;
-    let area_top = top_margin;
-    let area_height = height.saturating_sub(top_margin + bottom_margin);
-
-    let Palette {
-        border,
-        panel_bg,
-        label_color,
-        value_color,
-        ..
-    } = palette;
-    let border_thickness = 2u32;
-
-    struct Panel {
-        label: &'static str,
-        value: String,
-        detail: String,
-    }
-
-    let fps_value = gpu_data.fps.map_or_else(|| "--".to_string(), |f| f.to_string());
-    let fps_detail = if gpu_data.fps.is_some() {
-        "FULLSCREEN".to_string()
-    } else {
-        "NO FULLSCREEN".to_string()
-    };
-
-    let gpu_value = gpu_percent.map_or_else(|| "N/A".to_string(), |p| format!("{p:.0}%"));
-    let gpu_detail = {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(t) = gpu_data.temp_edge_c { parts.push(format!("{t}C")); }
-        if let Some(w) = gpu_data.power_w { parts.push(format!("{w}W")); }
-        if let Some(r) = gpu_data.fan_rpm { parts.push(format!("{r}rpm")); }
-        if parts.is_empty() { "N/A".to_string() } else { parts.join(" ") }
-    };
-
-    let cpu_pct = sys.global_cpu_info().cpu_usage();
-    let cpu_value = format!("{cpu_pct:.0}%");
-    let cpu_detail = {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(m) = cpu_mhz {
-            parts.push(format_freq_mhz(m));
-        }
-        if let Some(t) = cpu_temp { parts.push(format!("{t:.0}C")); }
-        if let Some(w) = cpu_power { parts.push(format!("{w:.0}W")); }
-        if parts.is_empty() { "N/A".to_string() } else { parts.join(" ") }
-    };
-
-    let used_mb = sys.used_memory() / 1024 / 1024;
-    let total_mb = sys.total_memory() / 1024 / 1024;
-    let ram_pct = if total_mb > 0 { (used_mb as f32 / total_mb as f32) * 100.0 } else { 0.0 };
-    let ram_value = format!("{ram_pct:.0}%");
-    let ram_detail = format!("{used_mb}/{total_mb}MB");
-
-    let panels = [
-        Panel { label: "FPS", value: fps_value, detail: fps_detail },
-        Panel { label: "GPU", value: gpu_value, detail: gpu_detail },
-        Panel { label: "CPU", value: cpu_value, detail: cpu_detail },
-        Panel { label: "RAM", value: ram_value, detail: ram_detail },
-    ];
-
-    if is_portrait(rotation) {
-        let side_margin = 10u32;
-        let gap = 8u32;
-        let panel_count = panels.len() as u32;
-        let usable_height = area_height.saturating_sub(gap * (panel_count - 1));
-        let panel_height = usable_height / panel_count;
-        let panel_width = width.saturating_sub(side_margin * 2);
-
-        let value_scale = 10u32;
-        let label_scale = 2u32;
-        let detail_scale = 2u32;
-        let label_height = Framebuffer::text_height(label_scale);
-        let detail_height = Framebuffer::text_height(detail_scale);
-        let value_height = Framebuffer::text_height(value_scale);
-        let padding = 8u32;
-
-        let mut y = area_top;
-        for panel in &panels {
-            fb.fill_rect(side_margin, y, panel_width, panel_height, border.0, border.1, border.2);
-            fb.fill_rect(
-                side_margin + border_thickness,
-                y + border_thickness,
-                panel_width.saturating_sub(border_thickness * 2),
-                panel_height.saturating_sub(border_thickness * 2),
-                panel_bg.0, panel_bg.1, panel_bg.2,
-            );
-
-            let label_width = Framebuffer::text_width(panel.label, label_scale);
-            let label_x = side_margin + (panel_width.saturating_sub(label_width) / 2);
-            let label_y = y + padding;
-            fb.draw_text(label_x, label_y, panel.label, label_color.0, label_color.1, label_color.2, label_scale);
-
-            let detail_width = Framebuffer::text_width(&panel.detail, detail_scale);
-            let detail_x = side_margin + (panel_width.saturating_sub(detail_width) / 2);
-            let detail_y = y + panel_height.saturating_sub(detail_height + padding);
-            fb.draw_text(detail_x, detail_y, &panel.detail, label_color.0, label_color.1, label_color.2, detail_scale);
-
-            let value_width = Framebuffer::text_width(&panel.value, value_scale);
-            let value_x = side_margin + (panel_width.saturating_sub(value_width) / 2);
-            let middle_top = label_y + label_height;
-            let middle_bottom = detail_y;
-            let middle_space = middle_bottom.saturating_sub(middle_top);
-            let value_y = middle_top + middle_space.saturating_sub(value_height) / 2;
-            fb.draw_text(value_x, value_y, &panel.value, value_color.0, value_color.1, value_color.2, value_scale);
-
-            y += panel_height + gap;
-        }
-    } else {
-        let side_margin = 20u32;
-        let gap = 16u32;
-        let panel_count = panels.len() as u32;
-        let usable_width = width.saturating_sub(side_margin * 2);
-        let panel_width = (usable_width.saturating_sub(gap * (panel_count - 1))) / panel_count;
-
-        let value_scale = 18u32;
-        let label_scale = 3u32;
-        let detail_scale = 4u32;
-        let label_height = Framebuffer::text_height(label_scale);
-        let detail_height = Framebuffer::text_height(detail_scale);
-        let value_height = Framebuffer::text_height(value_scale);
-        let padding = 14u32;
-
-        let mut x = side_margin;
-        for panel in &panels {
-            fb.fill_rect(x, area_top, panel_width, area_height, border.0, border.1, border.2);
-            fb.fill_rect(
-                x + border_thickness,
-                area_top + border_thickness,
-                panel_width.saturating_sub(border_thickness * 2),
-                area_height.saturating_sub(border_thickness * 2),
-                panel_bg.0, panel_bg.1, panel_bg.2,
-            );
-
-            let label_width = Framebuffer::text_width(panel.label, label_scale);
-            let label_x = x + panel_width.saturating_sub(label_width) / 2;
-            let label_y = area_top + padding;
-            fb.draw_text(label_x, label_y, panel.label, label_color.0, label_color.1, label_color.2, label_scale);
-
-            let detail_width = Framebuffer::text_width(&panel.detail, detail_scale);
-            let detail_x = x + panel_width.saturating_sub(detail_width) / 2;
-            let detail_y = area_top + area_height.saturating_sub(detail_height + padding);
-            fb.draw_text(detail_x, detail_y, &panel.detail, label_color.0, label_color.1, label_color.2, detail_scale);
-
-            let value_width = Framebuffer::text_width(&panel.value, value_scale);
-            let value_x = x + panel_width.saturating_sub(value_width) / 2;
-            let middle_top = label_y + label_height;
-            let middle_bottom = detail_y;
-            let middle_space = middle_bottom.saturating_sub(middle_top);
-            let value_y = middle_top + middle_space.saturating_sub(value_height) / 2;
-            fb.draw_text(value_x, value_y, &panel.value, value_color.0, value_color.1, value_color.2, value_scale);
-
-            x += panel_width + gap;
-        }
-    }
-}
-
 /// Isi framebuffer dengan background, atau layar polos kalau tidak ada.
 ///
 /// Dipakai untuk framebuffer "dasar" (landscape maupun portrait) SEBELUM
 /// digambar isinya dan sebelum rotasi — jadi background ikut terputar bersama
 /// teks, persis seperti konten lainnya.
-fn apply_background(fb: &mut Framebuffer, background: Option<&background::Background>, portrait: bool) {
+fn apply_background(
+    fb: &mut Framebuffer,
+    background: Option<&background::Background>,
+    portrait: bool,
+) {
     match background {
         Some(bg) => fb.as_bytes_mut().copy_from_slice(bg.pixels_for(portrait)),
         None => fb.clear(0x08, 0x08, 0x10),
-    }
-}
-
-/// Warna teks yang aman dibaca di atas background.
-///
-/// Tanpa background, warna accent dipakai apa adanya. Dengan background, kontras
-/// accent diuji terhadap luminansi area teks; kalau tidak cukup (mis. teks putih
-/// di atas foto terang), diganti hitam atau putih mana yang lebih kontras.
-fn readable(
-    bg: Option<&background::Background>,
-    accent: (u8, u8, u8),
-    rotation: Rotation,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-) -> (u8, u8, u8) {
-    match bg {
-        Some(b) => b.text_color_for(accent, x, y, w, h, is_portrait(rotation)),
-        None => accent,
     }
 }
 
@@ -1496,331 +662,6 @@ fn fit_text_scale(text: &str, max_width: u32, max_scale: u32) -> u32 {
     let advance = Framebuffer::text_width("x", 1).max(1);
     let fit_by_width = max_width / (chars * advance);
     max_scale.min(fit_by_width).max(1)
-}
-
-/// Gambar jam digital besar di tengah area yang biasanya dipakai bar EQ,
-/// dipanggil sebagai pengganti `draw_bars` saat lagi diam/idle (bar EQ kosong
-/// nggak ada gunanya digambar terus). Baris info kecil (`draw_status_lines`)
-/// tetap digambar terpisah seperti biasa, tidak terpengaruh fungsi ini.
-fn draw_idle_clock(
-    fb: &mut Framebuffer,
-    accent: (u8, u8, u8),
-    rotation: Rotation,
-    date_marquee: &mut Marquee,
-    bg: Option<&background::Background>,
-) {
-    let width = fb.width();
-    let height = fb.height();
-
-    let (r, g, b) = accent;
-    let now = Local::now();
-
-    if is_portrait(rotation) {
-        let top_margin = 80u32;
-        let bottom_margin = 10u32;
-        let area_top = top_margin;
-        let area_height = height.saturating_sub(top_margin + bottom_margin);
-
-        let gap = 12u32;
-
-        let time_str = now.format("%H:%M:%S").to_string();
-        let date_str = now.format("%A, %d %B %Y").to_string();
-
-        // Di portrait lebarnya hanya 462 px, dan skala tetap yang lama membuat
-        // jam (480 px) meluap ke tepi. Skala dihitung dari teks yang benar-benar
-        // ada supaya locale dengan nama hari/bulan lebih panjang tidak meluap
-        // lagi di kemudian hari — di sini cuma perlu dikecilkan dari 10 ke 9.
-        let avail = width.saturating_sub(16);
-        let time_scale = fit_text_scale(&time_str, avail, 8);
-        let date_scale = fit_text_scale(&date_str, avail, 2);
-
-        let time_width = Framebuffer::text_width(&time_str, time_scale);
-        let time_height = Framebuffer::text_height(time_scale);
-
-        let date_width = Framebuffer::text_width(&date_str, date_scale);
-        let date_height = Framebuffer::text_height(date_scale);
-
-        let block_height = time_height + gap + date_height;
-        let block_top = area_top + area_height.saturating_sub(block_height) / 2;
-
-        let time_x = width.saturating_sub(time_width) / 2;
-        let (tr, tg, tb) = readable(bg, (r, g, b), rotation, time_x, block_top, time_width, time_height);
-        fb.draw_text(time_x, block_top, &time_str, tr, tg, tb, time_scale);
-
-        let date_y = block_top + time_height + gap;
-        // Kalau tanggal muat, gambar diam di tengah. Kalau tidak (locale dengan
-        // nama hari/bulan panjang), scroll seperti judul lagu — skalanya
-        // ditahan di cap `3` supaya teksnya tetap terbaca, bukan diperkecil
-        // sampai tak berguna.
-        let clip_left = 8u32;
-        let clip_right = width.saturating_sub(8);
-        let date_area = clip_right.saturating_sub(clip_left);
-        if date_area > 0 {
-            if date_marquee.tick(&date_str, date_area, date_scale) {
-                let loop_text = format!("{date_str}{MARQUEE_GAP}");
-                let loop_width = Framebuffer::text_width(&loop_text, date_scale) as i64;
-                let base_x = clip_left as i64 - date_marquee.offset_px as i64;
-                let (dr, dg, db) = readable(bg, (r, g, b), rotation, clip_left, date_y, date_area, date_height);
-                fb.draw_text_clipped(
-                    base_x, date_y, &loop_text, dr, dg, db, date_scale, clip_left, clip_right,
-                );
-                fb.draw_text_clipped(
-                    base_x + loop_width, date_y, &loop_text, dr, dg, db, date_scale, clip_left,
-                    clip_right,
-                );
-            } else {
-                let date_x = clip_left + date_area.saturating_sub(date_width) / 2;
-                let (dr, dg, db) = readable(bg, (r, g, b), rotation, date_x, date_y, date_width, date_height);
-                fb.draw_text(date_x, date_y, &date_str, dr, dg, db, date_scale);
-            }
-        }
-    } else {
-        let top_margin = 100u32;
-        let bottom_margin = 10u32;
-        let area_top = top_margin;
-        let area_height = height.saturating_sub(top_margin + bottom_margin);
-
-        let time_scale = 20u32;
-        let date_scale = 6u32;
-        let gap = 20u32;
-
-        let time_str = now.format("%H:%M:%S").to_string();
-        let time_width = Framebuffer::text_width(&time_str, time_scale);
-        let time_height = Framebuffer::text_height(time_scale);
-
-        let date_str = now.format("%A, %d %B %Y").to_string();
-        let date_width = Framebuffer::text_width(&date_str, date_scale);
-        let date_height = Framebuffer::text_height(date_scale);
-
-        let block_height = time_height + gap + date_height;
-        let block_top = area_top + area_height.saturating_sub(block_height) / 2;
-
-        let time_x = width.saturating_sub(time_width) / 2;
-        let (tr, tg, tb) = readable(bg, (r, g, b), rotation, time_x, block_top, time_width, time_height);
-        fb.draw_text(time_x, block_top, &time_str, tr, tg, tb, time_scale);
-
-        let date_y = block_top + time_height + gap;
-        // Kalau tanggal muat, gambar diam di tengah. Kalau tidak (locale dengan
-        // nama hari/bulan panjang), scroll seperti judul lagu — skalanya
-        // ditahan di cap `3` supaya teksnya tetap terbaca, bukan diperkecil
-        // sampai tak berguna.
-        let clip_left = 8u32;
-        let clip_right = width.saturating_sub(8);
-        let date_area = clip_right.saturating_sub(clip_left);
-        if date_area > 0 {
-            if date_marquee.tick(&date_str, date_area, date_scale) {
-                let loop_text = format!("{date_str}{MARQUEE_GAP}");
-                let loop_width = Framebuffer::text_width(&loop_text, date_scale) as i64;
-                let base_x = clip_left as i64 - date_marquee.offset_px as i64;
-                let (dr, dg, db) = readable(bg, (r, g, b), rotation, clip_left, date_y, date_area, date_height);
-                fb.draw_text_clipped(
-                    base_x, date_y, &loop_text, dr, dg, db, date_scale, clip_left, clip_right,
-                );
-                fb.draw_text_clipped(
-                    base_x + loop_width, date_y, &loop_text, dr, dg, db, date_scale, clip_left,
-                    clip_right,
-                );
-            } else {
-                let date_x = clip_left + date_area.saturating_sub(date_width) / 2;
-                let (dr, dg, db) = readable(bg, (r, g, b), rotation, date_x, date_y, date_width, date_height);
-                fb.draw_text(date_x, date_y, &date_str, dr, dg, db, date_scale);
-            }
-        }
-    }
-}
-
-/// Gambar 3 baris info di atas layar:
-/// - Baris 1: CPU usage + frekuensi real-time + suhu/power, GPU usage,
-///   uptime, jam, tanggal.
-/// - Baris 2: RAM, network throughput (KB/s) & disk IO (MB/s).
-/// - Baris 3: volume master & judul lagu/media yang sedang diputar.
-///
-/// Field yang datanya tidak tersedia (mis. GPU usage gagal diinisialisasi,
-/// atau tidak ada lagu yang diputar) ditampilkan sebagai "N/A" / "-",
-/// bukan dihilangkan, supaya posisi baris tetap konsisten.
-#[allow(clippy::too_many_arguments)]
-fn draw_status_lines(
-    fb: &mut Framebuffer,
-    sys: &System,
-    bg: Option<&background::Background>,
-    gpu_percent: Option<f32>,
-    gpu_data: &gpu_amd::GpuAmdData,
-    net_kb: (f64, f64),
-    disk_mb: (f64, f64),
-    volume: Option<(f32, bool)>,
-    cpu_temp: Option<f32>,
-    cpu_power: Option<f32>,
-    cpu_mhz: Option<u32>,
-    now_playing: Option<&str>,
-    marquee: &mut Marquee,
-    rotation: Rotation,
-) {
-    let color = (0xE0, 0xE0, 0xE0);
-
-    if is_portrait(rotation) {
-        let scale = 2u32;
-        let line_height = Framebuffer::text_height(scale) + 4;
-        let margin = 8u32;
-
-        let cpu = sys.global_cpu_info().cpu_usage();
-        let used_mb = sys.used_memory() / 1024 / 1024;
-        let total_mb = sys.total_memory() / 1024 / 1024;
-        let uptime_str = format_uptime(System::uptime());
-        let now = Local::now();
-        let time_str = now.format("%H:%M:%S").to_string();
-        let date_str = now.format("%Y-%m-%d").to_string();
-
-        let gpu_str = match gpu_percent {
-            Some(p) => format!("{p:.0}%"),
-            None => "N/A".to_string(),
-        };
-        let gpu_hw_str = {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(t) = gpu_data.temp_edge_c { parts.push(format!("{t}C")); }
-            if let Some(w) = gpu_data.power_w     { parts.push(format!("{w}W")); }
-            if let Some(r) = gpu_data.fan_rpm     { parts.push(format!("{r}rpm")); }
-            if let Some(f) = gpu_data.fps         { parts.push(format!("{f}fps")); }
-            parts.join(" ")
-        };
-        let gpu_full = if gpu_hw_str.is_empty() { gpu_str } else { format!("{gpu_str} {gpu_hw_str}") };
-
-        let cpu_hw_str = match (cpu_temp, cpu_power) {
-            (Some(t), Some(w)) => format!("{t:.0}C {w:.0}W"),
-            (Some(t), None)    => format!("{t:.0}C"),
-            (None,    Some(w)) => format!("{w:.0}W"),
-            (None,    None)    => "N/A".to_string(),
-        };
-        let cpu_freq_str = match cpu_mhz {
-            Some(m) => format_freq_mhz(m),
-            None => "N/A".to_string(),
-        };
-
-        let (net_down, net_up) = net_kb;
-        let (disk_read, disk_write) = disk_mb;
-        let volume_str = match volume {
-            Some((_, true)) => "MUTE".to_string(),
-            Some((pct, false)) => format!("{pct:.0}%"),
-            None => "N/A".to_string(),
-        };
-        let song_str = now_playing.unwrap_or("-");
-
-        // Warna per baris: kontras diuji terhadap background di area baris itu,
-        // jadi teks putih otomatis jadi hitam di atas foto terang.
-        let line_w = fb.width().saturating_sub(margin * 2);
-        let mut y = margin;
-        let line = |fb: &mut Framebuffer, s: &str, bg: Option<&background::Background>, rot: Rotation, y: u32, w: u32, scale: u32, base: (u8,u8,u8)| {
-            let (r, g, b) = readable(bg, base, rot, margin, y, w, Framebuffer::text_height(scale));
-            fb.draw_text(margin, y, s, r, g, b, scale);
-        };
-        line(fb, &format!("CPU {cpu:.0}% {cpu_freq_str} {cpu_hw_str}"), bg, rotation, y, line_w, scale, color);
-        y += line_height;
-        line(fb, &format!("GPU {gpu_full}"), bg, rotation, y, line_w, scale, color);
-        y += line_height;
-        line(fb, &format!("MEM {used_mb}/{total_mb}MB  UP {uptime_str}"), bg, rotation, y, line_w, scale, color);
-        y += line_height;
-        line(fb, &format!("NET {net_down:.0}/{net_up:.0}KB/S D {disk_read:.1}/{disk_write:.1}MB/S"), bg, rotation, y, line_w, scale, color);
-        y += line_height;
-        line(fb, &format!("VOL {volume_str}  {time_str}  {date_str}"), bg, rotation, y, line_w, scale, color);
-        y += line_height;
-
-        let title_x0 = margin;
-        let title_x1 = fb.width().saturating_sub(margin);
-        let available_width = title_x1.saturating_sub(title_x0);
-        let (npx, npy, npz) = readable(bg, color, rotation, title_x0, y, available_width, Framebuffer::text_height(scale));
-        if available_width > 0 {
-            if marquee.tick(song_str, available_width, scale) {
-                let loop_text = format!("{song_str}{MARQUEE_GAP}");
-                let loop_width = Framebuffer::text_width(&loop_text, scale) as i64;
-                let base_x = title_x0 as i64 - marquee.offset_px as i64;
-                fb.draw_text_clipped(base_x, y, &loop_text, npx, npy, npz, scale, title_x0, title_x1);
-                fb.draw_text_clipped(base_x + loop_width, y, &loop_text, npx, npy, npz, scale, title_x0, title_x1);
-            } else {
-                fb.draw_text(title_x0, y, song_str, npx, npy, npz, scale);
-            }
-        }
-    } else {
-        let scale = STATUS_TEXT_SCALE;
-        let line_height = Framebuffer::text_height(scale) + 6;
-
-        let cpu = sys.global_cpu_info().cpu_usage();
-        let used_mb = sys.used_memory() / 1024 / 1024;
-        let total_mb = sys.total_memory() / 1024 / 1024;
-        let uptime_str = format_uptime(System::uptime());
-        let now = Local::now();
-        let time_str = now.format("%H:%M:%S").to_string();
-        let date_str = now.format("%Y-%m-%d").to_string();
-
-        let gpu_str = match gpu_percent {
-            Some(p) => format!("{p:.0}%"),
-            None => "N/A".to_string(),
-        };
-        let gpu_hw_str = {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(t) = gpu_data.temp_edge_c { parts.push(format!("{t}C")); }
-            if let Some(w) = gpu_data.power_w     { parts.push(format!("{w}W")); }
-            if let Some(r) = gpu_data.fan_rpm     { parts.push(format!("{r}rpm")); }
-            if let Some(f) = gpu_data.fps         { parts.push(format!("{f}fps")); }
-            parts.join(" ")
-        };
-        let gpu_full = if gpu_hw_str.is_empty() { gpu_str } else { format!("{gpu_str} {gpu_hw_str}") };
-
-        let cpu_hw_str = match (cpu_temp, cpu_power) {
-            (Some(t), Some(w)) => format!("{t:.0}C {w:.0}W"),
-            (Some(t), None)    => format!("{t:.0}C"),
-            (None,    Some(w)) => format!("{w:.0}W"),
-            (None,    None)    => "N/A".to_string(),
-        };
-        let cpu_freq_str = match cpu_mhz {
-            Some(m) => format_freq_mhz(m),
-            None => "N/A".to_string(),
-        };
-        let line1 = format!(
-            "CPU {cpu:.0}% {cpu_freq_str} {cpu_hw_str}  GPU {gpu_full}  UP {uptime_str}  {time_str}  {date_str}"
-        );
-
-        let (net_down, net_up) = net_kb;
-        let (disk_read, disk_write) = disk_mb;
-        let line2 = format!(
-            "MEM {used_mb}/{total_mb}MB  NET DN {net_down:.0}KB/S UP {net_up:.0}KB/S  DISK R {disk_read:.1}MB/S W {disk_write:.1}MB/S"
-        );
-
-        let volume_str = match volume {
-            Some((_, true)) => "MUTE".to_string(),
-            Some((pct, false)) => format!("{pct:.0}%"),
-            None => "N/A".to_string(),
-        };
-        let song_str = now_playing.unwrap_or("-");
-        let line3_prefix = format!("VOL {volume_str}  NOW PLAYING: ");
-        let status_w = fb.width().saturating_sub(40);
-        let mut y = 8u32;
-        let (r1, g1, b1) = readable(bg, color, rotation, 20, y, status_w, Framebuffer::text_height(scale));
-        fb.draw_text(20, y, &line1, r1, g1, b1, scale);
-        y += line_height;
-        let (r2, g2, b2) = readable(bg, color, rotation, 20, y, status_w, Framebuffer::text_height(scale));
-        fb.draw_text(20, y, &line2, r2, g2, b2, scale);
-        y += line_height;
-
-        let (r3, g3, b3) = readable(bg, color, rotation, 20, y, status_w, Framebuffer::text_height(scale));
-        let prefix_width = fb.draw_text(20, y, &line3_prefix, r3, g3, b3, scale);
-        let title_x0 = 20 + prefix_width;
-        let title_x1 = fb.width().saturating_sub(20);
-        let (npx, npy, npz) = readable(
-            bg, color, rotation, title_x0, y,
-            title_x1.saturating_sub(title_x0), Framebuffer::text_height(scale),
-        );
-        let available_width = title_x1.saturating_sub(title_x0);
-
-        if available_width == 0 {
-        } else if marquee.tick(song_str, available_width, scale) {
-            let loop_text = format!("{song_str}{MARQUEE_GAP}");
-            let loop_width = Framebuffer::text_width(&loop_text, scale) as i64;
-            let base_x = title_x0 as i64 - marquee.offset_px as i64;
-            fb.draw_text_clipped(base_x, y, &loop_text, npx, npy, npz, scale, title_x0, title_x1);
-            fb.draw_text_clipped(base_x + loop_width, y, &loop_text, npx, npy, npz, scale, title_x0, title_x1);
-        } else {
-            fb.draw_text(title_x0, y, song_str, npx, npy, npz, scale);
-        }
-    }
 }
 
 /// Format frekuensi CPU: >= 1000 MHz tampil sebagai GHz 1 desimal
@@ -1860,10 +701,10 @@ mod dashboard_tests {
                 .into_iter(),
         )
         .unwrap();
-        assert_eq!(defaults.profile, Profile::Grid);
+        assert_eq!(defaults.view, View::Grid);
         assert_eq!(defaults.theme, Theme::Standard);
         assert_eq!((defaults.idle_fps, defaults.active_fps), (2.0, 15.0));
-        assert!(!defaults.no_audio && defaults.inferrig_url.is_none());
+        assert!(!defaults.no_audio && defaults.view.url().is_none());
 
         let args = [
             "--audio",
@@ -1875,23 +716,72 @@ mod dashboard_tests {
             "examples/inference.json",
         ];
         let c = parse_args_from(args.map(str::to_owned).into_iter()).unwrap();
-        assert_eq!(c.profile, Profile::Inference);
+        assert_eq!(c.view.name(), "local + AI");
         assert_eq!(c.theme, Theme::Standard);
         assert_eq!(c.idle_fps, 7.0);
         assert!(!c.no_audio);
-        assert!(c.inferrig_url.is_some());
+        assert!(c.view.url().is_some());
         let monitor = parse_args_from(
-            ["--config", "examples/monitor.json"].map(str::to_owned).into_iter(),
-        ).unwrap();
-        assert_eq!((monitor.profile, monitor.theme), (Profile::Inference, Theme::Monitor));
-        assert!(monitor.inferrig_url.is_some() && monitor.no_audio);
+            ["--config", "examples/monitor.json"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(
+            (monitor.view.name(), monitor.theme),
+            ("remote monitor", Theme::Monitor)
+        );
+        assert!(monitor.view.url().is_some() && monitor.no_audio);
         for flag in ["--classic", "--no-inferrig"] {
             let args = ["--config", "examples/inference.json", flag];
             assert!(parse_args_from(args.map(str::to_owned).into_iter())
                 .unwrap()
-                .inferrig_url
+                .view
+                .url()
                 .is_none());
         }
+    }
+
+    #[test]
+    fn resolved_views_are_independent_of_connectivity() {
+        let parse = |args: [&str; 3]| {
+            parse_args_from(args.map(str::to_owned).into_iter())
+                .unwrap()
+                .view
+        };
+        assert_eq!(
+            parse(["--config", "examples/monitor.json", "--no-inferrig"]),
+            View::InferenceLocal(None)
+        );
+        assert_eq!(
+            parse(["--config", "examples/monitor.json", "--classic"]),
+            View::Classic
+        );
+        assert_eq!(
+            View::resolve(Profile::Grid, Theme::Monitor, None),
+            View::Grid
+        );
+        assert!(!View::Monitor("url".into()).local());
+    }
+    #[test]
+    fn inference_defaults_to_monitor() {
+        let config = parse_args_from(
+            ["--config", "examples/inference.json"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(
+            (config.view.name(), config.theme),
+            ("remote monitor", Theme::Monitor)
+        );
+        assert!(config.view.url().is_some() && config.no_audio);
+    }
+
+    #[test]
+    fn unknown_theme_is_rejected_by_config_and_cli() {
+        assert!(serde_json::from_str::<settings::Settings>(r#"{"theme":"unknown"}"#).is_err());
+        assert!(parse_args_from(["--theme", "unknown"].map(str::to_owned).into_iter()).is_err());
     }
 
     #[test]
@@ -1921,28 +811,36 @@ mod dashboard_tests {
 
     #[test]
     fn render_previews() {
-        let mut sys = System::new();
-        sys.refresh_memory();
-        let gpu = gpu_amd::GpuAmdData {
-            temp_edge_c: Some(51),
+        let gpu = sensors::Gpu {
+            temperature_c: Some(51),
             power_w: Some(82),
             ..Default::default()
         };
         let readings = Readings {
-            sys: &sys,
-            gpu: &gpu,
+            cpu_percent: 32.,
+            used_bytes: 8192 * 1048576,
+            total_bytes: 16384 * 1048576,
+            uptime_secs: 1834,
+            gpu,
             gpu_percent: Some(42.0),
             cpu_temp: Some(55.0),
             cpu_power: Some(65.0),
             cpu_mhz: Some(4200),
-            net: (1024.0, 256.0),
-            disk: (8.0, 1.2),
+            net: sensors::Network {
+                down_kib: 1024.,
+                up_kib: 256.,
+            },
+            disk: Some(sensors::Disk {
+                read_mib: 8.,
+                write_mib: 1.2,
+            }),
             volume: Some((70.0, false)),
         };
         let ai = inferrig::InferrigState {
             lifecycle: Some(inferrig::Lifecycle {
                 state: "ready".into(),
-                active_model: Some("Qwen3-8B".into()),
+                active_model: Some("Модель Qwen3-8B".into()),
+                ..Default::default()
             }),
             telemetry: serde_json::from_str(
                 r#"{"generation_tokens_per_second":42.7,
@@ -1950,6 +848,8 @@ mod dashboard_tests {
                 "host":{"gpu_memory":{"kind":"gtt","used_bytes":8589934592}}}"#,
             )
             .unwrap(),
+            status: inferrig::Status::Ready,
+            ..Default::default()
         };
         let dir = std::path::Path::new("target/dashboard-previews");
         std::fs::create_dir_all(dir).unwrap();
@@ -1958,10 +858,9 @@ mod dashboard_tests {
                 (w, h, Rotation::Deg0, "landscape"),
                 (h, w, Rotation::Deg90, "portrait"),
             ] {
-                for (profile, theme) in [("grid", Theme::Standard), ("inference", Theme::Terminal)]
-                {
+                for profile in ["grid", "inference"] {
                     let color = ColorMode::Default;
-                    let palette = Palette::new(theme, color);
+                    let palette = Palette::new(Theme::Standard, color);
                     let mut fb = Framebuffer::new(Resolution::new(w, h));
                     let mut marquee = Marquee::new();
                     if profile == "grid" {
@@ -1969,6 +868,7 @@ mod dashboard_tests {
                             (i as f32 * 0.21).sin().abs()
                         });
                         grid::draw(
+                            Local::now(),
                             &mut fb,
                             &readings,
                             Some("Now playing"),
@@ -1989,12 +889,11 @@ mod dashboard_tests {
                             rotation,
                         );
                     }
-                    assert!(fb.as_bytes().chunks_exact(3).any(|px| px
-                        == [
-                            palette.value_color.0,
-                            palette.value_color.1,
-                            palette.value_color.2
-                        ]));
+                    assert!(fb.as_bytes().as_chunks::<3>().0.contains(&[
+                        palette.value_color.0,
+                        palette.value_color.1,
+                        palette.value_color.2
+                    ]));
                     std::fs::write(
                         dir.join(format!("{profile}-{orientation}-{w}x{h}.png")),
                         png_save::encode(&fb),
@@ -2003,5 +902,84 @@ mod dashboard_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rendering_tests {
+    use super::*;
+
+    #[test]
+    fn classic_background_native_panel() {
+        let res = Resolution::new(1280, 480);
+        let bg = background::load(
+            std::path::Path::new("tests/fixtures/baseline_420.jpg"),
+            res,
+            Resolution::new(480, 1280),
+            15,
+        )
+        .unwrap();
+        let mut fb = Framebuffer::new(res);
+        apply_background(&mut fb, Some(&bg), false);
+        draw_idle_clock(
+            Local::now(),
+            &mut fb,
+            (255, 255, 255),
+            Rotation::Deg0,
+            &mut Marquee::new(),
+            Some(&bg),
+        );
+    }
+    #[test]
+    fn sound_between_frames_is_seen_once() {
+        let ring = audio::SharedRing::default();
+        audio::push_mono_samples(
+            &ring,
+            std::iter::repeat_n(0.5, 4410).chain(std::iter::repeat_n(0., 17640)),
+        );
+        let (window, at) = audio::take_latest(&ring, FFT_SIZE);
+        assert!(is_silent(&window, DEFAULT_SILENCE_THRESHOLD));
+        assert!(at.is_some());
+        assert!(audio::take_latest(&ring, FFT_SIZE).1.is_none());
+    }
+    #[test]
+    fn audio_expires() {
+        let ring = audio::SharedRing::default();
+        audio::push_mono_samples(&ring, [0.25; FFT_SIZE].into_iter());
+        assert!(!is_silent(
+            &audio::take_latest(&ring, FFT_SIZE).0,
+            DEFAULT_SILENCE_THRESHOLD
+        ));
+
+        assert!(is_silent(
+            &audio::take_latest(&ring, FFT_SIZE).0,
+            DEFAULT_SILENCE_THRESHOLD
+        ));
+    }
+    #[test]
+    fn small_clock_fits_panel() {
+        for (w, h) in [(640, 172), (360, 360), (172, 640), (1280, 480), (1920, 462)] {
+            let height = h - classic_top(w) - 10;
+            let (time, date, gap) =
+                clock_scales(w, height, "00:00:00", "Wednesday, 30 September 2026");
+            assert!(Framebuffer::text_width("00:00:00", time) <= w - 16);
+            assert!(
+                Framebuffer::text_height(time) + Framebuffer::text_height(date) + gap <= height
+            );
+        }
+    }
+
+    #[test]
+    fn silence_limits() {
+        for value in ["NaN", "inf", "-0.1", "1.1"] {
+            assert!(parse_args_from(
+                ["--silence-threshold", value]
+                    .map(str::to_owned)
+                    .into_iter()
+            )
+            .is_err());
+        }
+        assert!(is_silent(&[0.], 0.));
+        assert!(!is_silent(&[-0.1], 0.));
     }
 }

@@ -27,12 +27,12 @@
 mod imp {
     use std::time::Duration;
 
+    use windows::core::PCWSTR;
     use windows::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
         PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
     };
-    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 
     pub(super) struct Inner {
         query: isize,
@@ -43,7 +43,9 @@ mod imp {
     impl Drop for Inner {
         fn drop(&mut self) {
             // SAFETY: query valid selama `Inner` hidup; dicolose sekali saja.
-            unsafe { let _ = PdhCloseQuery(self.query); }
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
         }
     }
 
@@ -79,7 +81,9 @@ mod imp {
                 let mut query: isize = 0;
                 let err = PdhOpenQueryW(None, 0, &mut query);
                 if err != 0 {
-                    eprintln!("PERINGATAN: buka query PDH gagal (0x{err:08X}), frekuensi CPU akan N/A.");
+                    eprintln!(
+                        "PERINGATAN: buka query PDH gagal (0x{err:08X}), frekuensi CPU akan N/A."
+                    );
                     return None;
                 }
 
@@ -90,9 +94,9 @@ mod imp {
                     "\\Processor Information(_Total)\\% Processor Performance",
                     "\\Processor(_Total)\\% Processor Performance",
                 ] {
-                    let wide: Vec<u16> =
-                        path.encode_utf16().chain(std::iter::once(0)).collect();
-                    let err = PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut counter_perf);
+                    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+                    let err =
+                        PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut counter_perf);
                     if err == 0 {
                         ok = true;
                         break;
@@ -124,7 +128,11 @@ mod imp {
                     return None;
                 }
 
-                Some(Self { query, counter_perf, base_mhz })
+                Some(Self {
+                    query,
+                    counter_perf,
+                    base_mhz,
+                })
             }
         }
 
@@ -144,7 +152,11 @@ mod imp {
                     return None;
                 }
                 let perf = value.Anonymous.doubleValue.max(0.0);
-                Some((self.base_mhz as f64 * perf / 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32)
+                Some(
+                    (self.base_mhz as f64 * perf / 100.0)
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32,
+                )
             }
         }
     }
@@ -157,47 +169,12 @@ mod imp {
 mod imp {
     use std::fs;
 
-    pub(super) struct Inner {
-        /// Base clock (kHz) sebagai fallback kalau `scaling_cur_freq` tidak ada.
-        base_khz: u64,
-    }
-
-    /// Baca base clock statis: prefer `cpuinfo_max_freq` (kHz), fallback parse
-    /// `model name` di `/proc/cpuinfo` (mis. "3.70GHz" -> 3_700_000 kHz).
-    fn base_khz() -> Option<u64> {
-        let via_sysfs =
-            fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok());
-        if let Some(khz) = via_sysfs {
-            return Some(khz);
-        }
-
-        let cpuinfo = fs::read_to_string("/proc/cpuinfo").ok()?;
-        for line in cpuinfo.lines() {
-            let line = line.trim();
-            if !line.starts_with("model name") {
-                continue;
-            }
-            if let Some(ghz_pos) = line.find("GHz") {
-                let segment = &line[..ghz_pos];
-                if let Some(last_space) = segment.rfind(' ') {
-                    if let Ok(ghz) = segment[last_space + 1..].trim().parse::<f64>() {
-                        return Some((ghz * 1_000_000.0).round() as u64);
-                    }
-                }
-            }
-        }
-        None
-    }
+    pub(super) struct Inner;
 
     /// Rata-rata `scaling_cur_freq` (kHz) di semua core (cpuN). SMT double-count
     /// tidak masalah — konvensi yang sama dipakai banyak tool monitor lain.
-    fn read_scaling_khz(base: u64) -> u64 {
-        let dirs = match fs::read_dir("/sys/devices/system/cpu") {
-            Ok(d) => d,
-            Err(_) => return base,
-        };
+    fn read_scaling_khz() -> Option<u64> {
+        let dirs = fs::read_dir("/sys/devices/system/cpu").ok()?;
         let mut total = 0u64;
         let mut n = 0u32;
         for entry in dirs.flatten() {
@@ -215,21 +192,16 @@ mod imp {
                 n += 1;
             }
         }
-        if n == 0 { base } else { total / u64::from(n) }
+        total.checked_div(u64::from(n))
     }
 
     impl Inner {
         pub(super) fn new() -> Option<Self> {
-            let base_khz = base_khz()?;
-            if base_khz == 0 {
-                return None;
-            }
-            Some(Self { base_khz })
+            Some(Self)
         }
 
-        /// Frekuensi saat ini (MHz): rata-rata `scaling_cur_freq`, fallback base.
         pub(super) fn sample_mhz(&self) -> Option<u32> {
-            let khz = read_scaling_khz(self.base_khz);
+            let khz = read_scaling_khz()?;
             Some((khz / 1000).min(u64::from(u32::MAX)) as u32)
         }
     }
@@ -312,23 +284,11 @@ impl CpuFreq {
     /// Inisialisasi pembaca frekuensi. Kalau gagal (driver/API tidak ada),
     /// cetak peringatan dan lanjut (bukan exit).
     pub fn new() -> Self {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
-            return CpuFreq {
+            CpuFreq {
                 inner: imp::Inner::new().map(|imp| Inner { imp }),
-            };
-        }
-        #[cfg(target_os = "linux")]
-        {
-            return CpuFreq {
-                inner: imp::Inner::new().map(|imp| Inner { imp }),
-            };
-        }
-        #[cfg(target_os = "macos")]
-        {
-            return CpuFreq {
-                inner: imp::Inner::new().map(|imp| Inner { imp }),
-            };
+            }
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         CpuFreq { inner: None }
@@ -364,6 +324,7 @@ mod macos_tests {
     /// Kext-nya harus terdeteksi (user client bisa dibuka tanpa root —
     /// privilege check terjadi saat memanggil selector, bukan saat open).
     #[test]
+    #[ignore = "requires AMDRyzenCPUPowerManagement"]
     fn kext_is_detected() {
         assert!(
             imp::Inner::new().is_some(),
@@ -374,6 +335,7 @@ mod macos_tests {
     /// Pembacaan real-time butuh root. Sebagai user biasa hasilnya `None`
     /// (LCD menampilkan N/A) — itu perilaku yang benar, bukan kegagalan.
     #[test]
+    #[ignore = "requires AMD kext"]
     fn sample_is_none_without_root() {
         let Some(inner) = imp::Inner::new() else {
             return;

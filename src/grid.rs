@@ -5,7 +5,7 @@ use super::dashboard::{
 };
 use super::{
     format_freq_mhz, format_uptime, is_portrait, level_color, ColorMode, Framebuffer, Local,
-    Marquee, Rotation, System,
+    Marquee, Rotation,
 };
 
 #[derive(Clone, Copy)]
@@ -38,7 +38,10 @@ fn value(fb: &mut Framebuffer, r: Rect, text: &str, style: Style) {
 
 fn layout(w: u32, h: u32, portrait: bool) -> [Rect; 6] {
     let canvas = Rect { x: 0, y: 0, w, h };
-    if portrait {
+    if w == h {
+        let area = canvas.inset(4, 4);
+        std::array::from_fn(|i| area.row(i as u32 / 2, 3).col(i as u32 % 2, 2).inset(3, 3))
+    } else if portrait {
         let area = canvas.inset(5, 7);
         let row = |i| area.row(i, 4);
         let shrink = (row(2).h / 6).min(70);
@@ -107,14 +110,24 @@ fn processor(
 fn activity(
     fb: &mut Framebuffer,
     r: Rect,
-    net: (f64, f64),
-    disk: (f64, f64),
+    net: crate::sensors::Network,
+    disk: Option<crate::sensors::Disk>,
     portrait: bool,
     style: Style,
 ) {
     for (i, (group, labels, values, unit)) in [
-        ("NET", ["DL", "UP"], [net.0, net.1], "KB/S"),
-        ("DISK", ["READ", "WRITE"], [disk.0, disk.1], "MB/S"),
+        (
+            "NET",
+            ["DL", "UP"],
+            [Some(net.down_kib), Some(net.up_kib)],
+            "KIB/S",
+        ),
+        (
+            "DISK",
+            ["READ", "WRITE"],
+            [disk.map(|d| d.read_mib), disk.map(|d| d.write_mib)],
+            "MIB/S",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -127,8 +140,14 @@ fn activity(
         let body = panel(fb, group_rect, group, style);
         for j in 0..2 {
             let rect = body.row(j, 2);
-            let v = values[j as usize];
-            let text = if i == 0 {
+            let Some(v) = values[j as usize] else {
+                metric(fb, rect, labels[j as usize], "--", style);
+                continue;
+            };
+            let text = if v >= 1000. && rect.w < 100 {
+                let unit = if i == 0 { "M/S" } else { "G/S" };
+                format!("{:.1}{unit}", v / 1024.)
+            } else if i == 0 {
                 format!("{v:.0} {unit}")
             } else {
                 format!("{v:.1} {unit}")
@@ -139,6 +158,7 @@ fn activity(
 }
 
 fn date_time(
+    now: chrono::DateTime<Local>,
     fb: &mut Framebuffer,
     r: Rect,
     volume: Option<(f32, bool)>,
@@ -170,14 +190,17 @@ fn date_time(
         let stride = fb.width() as usize * 3;
         for y in inner.y + inner.h - height..inner.y + inner.h {
             let off = y as usize * stride + inner.x as usize * 3;
-            for pixel in fb.as_bytes_mut()[off..off + inner.w as usize * 3].chunks_exact_mut(3) {
-                if pixel == [bg.0, bg.1, bg.2] {
+            for pixel in fb.as_bytes_mut()[off..off + inner.w as usize * 3]
+                .as_chunks_mut::<3>()
+                .0
+            {
+                if *pixel == [bg.0, bg.1, bg.2] {
                     pixel.copy_from_slice(&[r / 3, g / 3, b / 3]);
                 }
             }
         }
     }
-    let now = Local::now();
+
     value(
         fb,
         date.row(0, 2),
@@ -192,6 +215,7 @@ fn date_time(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn now_playing(
     fb: &mut Framebuffer,
     r: Rect,
@@ -237,9 +261,11 @@ fn now_playing(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
+    now: chrono::DateTime<Local>,
     fb: &mut Framebuffer,
-    data: &Readings<'_>,
+    data: &Readings,
     title: Option<&str>,
     marquee: &mut Marquee,
     color: ColorMode,
@@ -248,7 +274,6 @@ pub(super) fn draw(
     bars: &[f32],
 ) {
     let Readings {
-        sys,
         gpu_percent,
         gpu,
         cpu_temp,
@@ -257,8 +282,9 @@ pub(super) fn draw(
         net,
         disk,
         volume,
+        ..
     } = *data;
-    let portrait = is_portrait(rotation) && fb.height() > fb.width();
+    let portrait = fb.width() == fb.height() || (is_portrait(rotation) && fb.height() > fb.width());
     let rects = layout(fb.width(), fb.height(), portrait);
     let small = rects[0].w < 170 || rects[0].h < 150;
     if small {
@@ -279,7 +305,14 @@ pub(super) fn draw(
         panel(
             fb,
             rects[i],
-            ["CPU", "GPU", "MEM", "ACTIVITY", "DATE TIME", "NOW PLAYING"][i],
+            [
+                "CPU",
+                if cfg!(windows) { "3D ALL / AMD" } else { "GPU" },
+                "MEM",
+                "ACTIVITY",
+                "DATE TIME",
+                "NOW PLAYING",
+            ][i],
             style,
         )
     });
@@ -287,12 +320,18 @@ pub(super) fn draw(
     processor(
         fb,
         cpu_box,
-        &format!("{:.0}%", sys.global_cpu_info().cpu_usage()),
+        &format!("{:.0}%", data.cpu_percent),
         [
             ("TEMP", cpu_temp.map_or_else(na, |x| format!("{x:.0}C"))),
             ("WATT", cpu_power.map_or_else(na, |x| format!("{x:.0}W"))),
             ("FREQ", cpu_mhz.map_or_else(na, format_freq_mhz)),
-            ("UP", format_uptime(System::uptime())),
+            (
+                "UP",
+                short_uptime(
+                    data.uptime_secs,
+                    if portrait { cpu_box.w } else { cpu_box.w / 3 },
+                ),
+            ),
         ],
         portrait,
         true,
@@ -303,7 +342,10 @@ pub(super) fn draw(
         gpu_box,
         &gpu_percent.map_or_else(na, |x| format!("{x:.0}%")),
         [
-            ("TEMP", gpu.temp_edge_c.map_or_else(na, |x| format!("{x}C"))),
+            (
+                "TEMP",
+                gpu.temperature_c.map_or_else(na, |x| format!("{x}C")),
+            ),
             ("WATT", gpu.power_w.map_or_else(na, |x| format!("{x}W"))),
             ("RPM", gpu.fan_rpm.map_or_else(na, |x| x.to_string())),
             ("FPS", gpu.fps.map_or_else(na, |x| x.to_string())),
@@ -323,8 +365,8 @@ pub(super) fn draw(
     } else {
         [first, rest.row(0, 2), rest.row(1, 2)]
     };
-    let used = sys.used_memory();
-    let total = sys.total_memory();
+    let used = data.used_bytes;
+    let total = data.total_bytes;
     for (cell, (label, text)) in cells.into_iter().zip([
         (
             "USAGE",
@@ -335,8 +377,8 @@ pub(super) fn draw(
     ]) {
         metric(fb, cell, label, &text, style);
     }
-    activity(fb, io, net, disk, portrait, style);
-    date_time(fb, date, volume, portrait, style);
+    activity(fb, io, net, disk, portrait && io.w < 140, style);
+    date_time(now, fb, date, volume, portrait, style);
     now_playing(
         fb,
         song,
@@ -347,4 +389,24 @@ pub(super) fn draw(
         portrait,
         style,
     );
+}
+
+fn short_uptime(seconds: u64, width: u32) -> String {
+    let full = format_uptime(seconds);
+    if Framebuffer::text_width(&full, 1) + 6 <= width {
+        return full;
+    }
+    let days = seconds / 86400;
+    format!("{days}D{:02}H", seconds / 3600 % 24)
+}
+
+#[test]
+fn uptime_fits_small_cells() {
+    let square = layout(360, 360, true);
+    assert!(square[0].w > 150);
+    for w in [square[0].w - 2, 64, 72] {
+        for uptime in [86399, 1234567, 12345678] {
+            assert!(Framebuffer::text_width(&short_uptime(uptime, w), 1) + 6 <= w);
+        }
+    }
 }

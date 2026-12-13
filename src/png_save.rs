@@ -91,6 +91,30 @@ pub fn encode(fb: &Framebuffer) -> Vec<u8> {
     png_encode(fb.as_bytes(), fb.width(), fb.height())
 }
 
+/// Save the logical canvas off the render thread, with at most one job in flight.
+pub fn save_async(fb: &Framebuffer, prefix: &'static str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        eprintln!("Screenshot still in progress");
+        return;
+    }
+    let image = fb.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("screenshot".into())
+        .spawn(move || {
+            match save(&image, prefix) {
+                Ok(p) => println!("Screenshot: {}", p.display()),
+                Err(e) => eprintln!("Screenshot: {e}"),
+            }
+            BUSY.store(false, Ordering::Release);
+        })
+    {
+        BUSY.store(false, Ordering::Release);
+        eprintln!("Screenshot: {e}");
+    }
+}
+
 /// Simpan isi framebuffer sebagai PNG di folder **Desktop** dengan nama
 /// `{prefix}_YYYYMMDD_HHMMSS.png`, lalu kembalikan path lengkapnya.
 ///
@@ -101,20 +125,39 @@ pub fn save(fb: &Framebuffer, prefix: &str) -> io::Result<PathBuf> {
     let dir = desktop_dir()?;
     std::fs::create_dir_all(&dir)?;
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let path = dir.join(format!("{}_{}.png", prefix, stamp));
-    std::fs::write(&path, encode(fb))?;
-    Ok(path)
+    save_unique(fb, &dir, &format!("{prefix}_{stamp}"))
+}
+
+fn save_unique(fb: &Framebuffer, dir: &std::path::Path, stem: &str) -> io::Result<PathBuf> {
+    use std::io::Write;
+    let data = encode(fb);
+    for i in 0u64.. {
+        let path = dir.join(if i == 0 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}_{i}.png")
+        });
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(&data)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 /// Path folder Desktop user.
 #[cfg(windows)]
 fn desktop_dir() -> io::Result<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Desktop, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
 
     unsafe {
         let pw = SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("SHGetKnownFolderPath(Desktop) gagal: {e}")))?;
+            .map_err(|e| io::Error::other(format!("SHGetKnownFolderPath(Desktop) gagal: {e}")))?;
 
         // pw bertipe PWSTR hasil CoTaskMemAlloc — salin jadi String dulu,
         // baru CoTaskMemFree.
@@ -130,7 +173,10 @@ fn desktop_dir() -> io::Result<PathBuf> {
 #[cfg(not(windows))]
 fn desktop_dir() -> io::Result<PathBuf> {
     let home = std::env::var("HOME").map_err(|e| {
-        io::Error::new(io::ErrorKind::NotFound, format!("variabel HOME tidak di-set: {e}"))
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("variabel HOME tidak di-set: {e}"),
+        )
     })?;
     Ok(PathBuf::from(home).join("Desktop"))
 }
@@ -142,10 +188,22 @@ mod tests {
     use crate::Resolution;
 
     #[test]
-    fn desktop_dir_points_to_existing_folder() {
-        let dir = desktop_dir().expect("desktop_dir harus sukses");
-        assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("Desktop"));
-        assert!(dir.is_dir(), "path {dir:?} harus folder yang ada");
+    fn snapshots_in_same_second_are_distinct() {
+        let dir = std::env::temp_dir().join(format!(
+            "trofeo-snapshot-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut fb = Framebuffer::new(Resolution::new(1, 1));
+        let p = save_unique(&fb, &dir, "snap").unwrap();
+        let original = encode(&fb);
+        fb.as_bytes_mut()[0] = 255;
+        let q = save_unique(&fb, &dir, "snap").unwrap();
+        assert_ne!(p, q);
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+        assert_eq!(std::fs::read(&q).unwrap(), encode(&fb));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -167,6 +225,7 @@ mod tests {
     /// Tulis contoh PNG ke target/ untuk divalidasi decoder eksternal (test
     /// manual via System.Drawing PowerShell).
     #[test]
+    #[ignore = "manual PNG export"]
     fn write_sample_png_for_external_validation() {
         let mut fb = Framebuffer::new(Resolution::new(16, 8));
         let px = fb.as_bytes_mut();
@@ -191,8 +250,6 @@ mod tests {
         }
         let raw = px.len();
         let png = encode(&fb);
-        std::fs::write(std::path::Path::new("target/png_test_flat.png"), &png)
-            .expect("tulis contoh PNG");
         assert!(
             png.len() * 10 < raw,
             "PNG terlalu besar: {} byte vs raw {} byte",

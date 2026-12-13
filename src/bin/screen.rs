@@ -4,11 +4,11 @@
 //! Virtual Display Driver) secara real-time via DXGI Desktop Duplication API,
 //! lalu mengirimkannya ke layar Trofeo LCD via USB HID atau LY.
 
-use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
+use std::time::{Duration, Instant};
 use trofeo_lcd::dxgi_capture::{self, CaptureResult, DxgiSession};
 use trofeo_lcd::png_save;
-use trofeo_lcd::{hotkey, Framebuffer, Resolution, Rotation, Screen};
+use trofeo_lcd::{hotkey, Framebuffer, Rotation, Screen};
 
 const DEFAULT_ACTIVE_FPS: f32 = 30.0;
 const DEFAULT_IDLE_FPS: f32 = 10.0;
@@ -31,14 +31,14 @@ struct Config {
 
 fn print_help() {
     println!(
-        "trofeo_screen — Second Monitor Streamer untuk Thermalright Trofeo Vision LCD\n\n\
+        "trofeo_screen — Second Monitor Streamer (Windows DXGI) untuk Thermalright Trofeo Vision LCD\n\n\
         PENGGUNAAN:\n\
         \x20 trofeo_screen [OPSI]\n\n\
         OPSI:\n\
         \x20 -l, --list-displays       Tampilkan daftar seluruh monitor terdeteksi lalu keluar\n\
         \x20 -d, --display <INDEX>     Index monitor yang akan di-stream ke LCD\n\
-        \x20                           (default: otomatis pilih monitor sesuai resolusi LCD,\n\
-        \x20                            atau monitor sekunder)\n\
+        \x20                           (default: satu monitor aktif sesuai resolusi LCD,\n\
+        \x20                            jika tidak unik tentukan --display)\n\
         \x20     --fps <N>             Target FPS saat layar ada perubahan (default: {DEFAULT_ACTIVE_FPS})\n\
         \x20     --idle-fps <N>        Target polling FPS saat layar diam (default: {DEFAULT_IDLE_FPS})\n\
         \x20 -q, --quality <1-100>     Kualitas kompresi JPEG (default: {DEFAULT_JPEG_QUALITY})\n\
@@ -72,27 +72,45 @@ fn parse_args() -> Result<Config> {
                 list_only = true;
             }
             "-d" | "--display" => {
-                let raw = args.next().ok_or_else(|| anyhow::anyhow!("--display butuh index angka"))?;
-                display_index = Some(raw.parse::<usize>()
-                    .map_err(|_| anyhow::anyhow!("--display: '{raw}' bukan angka index valid"))?);
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--display butuh index angka"))?;
+                display_index =
+                    Some(raw.parse::<usize>().map_err(|_| {
+                        anyhow::anyhow!("--display: '{raw}' bukan angka index valid")
+                    })?);
             }
             "-k" | "--screenshot-key" => {
-                let raw = args.next().ok_or_else(|| anyhow::anyhow!("--screenshot-key butuh nama tombol"))?;
-                screenshot_key = Some((hotkey::parse_key_name(&raw)?, raw.trim().to_ascii_lowercase()));
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--screenshot-key butuh nama tombol"))?;
+                screenshot_key = Some((
+                    hotkey::parse_key_name(&raw)?,
+                    raw.trim().to_ascii_lowercase(),
+                ));
             }
             "--fps" => {
-                let raw = args.next().ok_or_else(|| anyhow::anyhow!("--fps butuh nilai angka"))?;
-                active_fps = raw.parse::<f32>()
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--fps butuh nilai angka"))?;
+                active_fps = raw
+                    .parse::<f32>()
                     .map_err(|_| anyhow::anyhow!("--fps: '{raw}' bukan angka valid"))?;
             }
             "--idle-fps" => {
-                let raw = args.next().ok_or_else(|| anyhow::anyhow!("--idle-fps butuh nilai angka"))?;
-                idle_fps = raw.parse::<f32>()
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--idle-fps butuh nilai angka"))?;
+                idle_fps = raw
+                    .parse::<f32>()
                     .map_err(|_| anyhow::anyhow!("--idle-fps: '{raw}' bukan angka valid"))?;
             }
             "-q" | "--quality" => {
-                let raw = args.next().ok_or_else(|| anyhow::anyhow!("--quality butuh angka 1-100"))?;
-                quality = raw.parse::<u8>()
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--quality butuh angka 1-100"))?;
+                quality = raw
+                    .parse::<u8>()
                     .map_err(|_| anyhow::anyhow!("--quality: '{raw}' bukan angka 1-100 valid"))?
                     .clamp(1, 100);
             }
@@ -119,10 +137,8 @@ fn parse_args() -> Result<Config> {
         }
     }
 
-    if !(active_fps > 0.0) || !(idle_fps > 0.0) {
-        bail!("--fps dan --idle-fps harus berupa angka > 0");
-    }
-
+    trofeo_lcd::frame_interval(idle_fps)?;
+    trofeo_lcd::frame_interval(active_fps)?;
     Ok(Config {
         display_index,
         active_fps,
@@ -152,7 +168,10 @@ fn show_displays() -> Result<()> {
 
     println!("\nDaftar Monitor Terdeteksi:");
     println!("{:-<75}", "");
-    println!("{:<6} {:<24} {:<16} {:<12} {:<10}", "INDEX", "ADAPTER", "DEVICE", "RESOLUSI", "STATUS");
+    println!(
+        "{:<6} {:<24} {:<16} {:<12} {:<10}",
+        "INDEX", "ADAPTER", "DEVICE", "RESOLUSI", "STATUS"
+    );
     println!("{:-<75}", "");
 
     for d in &displays {
@@ -184,8 +203,11 @@ fn main() -> Result<()> {
         return show_displays();
     }
 
-    #[cfg(windows)]
+    if !cfg!(windows) {
+        bail!("trofeo_screen requires Windows (DXGI)");
+    }
     if config.hide_console {
+        #[cfg(windows)]
         hide_console_window()?;
     }
 
@@ -193,7 +215,7 @@ fn main() -> Result<()> {
     println!("  Trofeo Vision — Second Monitor Streamer");
     println!("============================================================");
 
-    let lcd = Screen::open(None)?;
+    let mut lcd = Screen::open(None)?;
     let resolution = lcd.resolution();
     println!("LCD: {}x{}", resolution.width, resolution.height);
 
@@ -214,16 +236,14 @@ fn main() -> Result<()> {
     }
 
     // Inisialisasi sesi penangkap layar DXGI
-    let capture_size = if matches!(config.rotation, Rotation::Deg90 | Rotation::Deg270) {
-        Resolution::new(resolution.height, resolution.width)
-    } else {
-        resolution
-    };
+    let capture_size = config.rotation.canvas(resolution);
     let mut session = match DxgiSession::for_resolution(config.display_index, capture_size) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("\nGAGAL menginisialisasi capture monitor: {e}");
-            eprintln!("Jalankan 'trofeo_screen --list-displays' untuk memeriksa monitor yang tersedia.");
+            eprintln!(
+                "Jalankan 'trofeo_screen --list-displays' untuk memeriksa monitor yang tersedia."
+            );
             bail!(e);
         }
     };
@@ -240,11 +260,10 @@ fn main() -> Result<()> {
     );
     println!("Streaming dimulai... Tekan Ctrl+C untuk berhenti.\n");
 
-    let mut fb = Framebuffer::new(capture_size);
-    let mut rotated = None;
+    let mut fb = Framebuffer::try_new(capture_size)?;
 
-    let active_frame_time = Duration::from_secs_f32(1.0 / config.active_fps);
-    let idle_frame_time = Duration::from_secs_f32(1.0 / config.idle_fps);
+    let active_frame_time = trofeo_lcd::frame_interval(config.active_fps)?;
+    let idle_frame_time = trofeo_lcd::frame_interval(config.idle_fps)?;
     let mut last_snap = Instant::now() - SNAP_MIN_INTERVAL;
 
     let mut has_frame = false;
@@ -255,38 +274,27 @@ fn main() -> Result<()> {
         // tidak fokus). Frame yang disimpan adalah frame terakhir yang tampil.
         if let Some(h) = &snap_hotkey {
             if hotkey::triggered(h.id) && last_snap.elapsed() >= SNAP_MIN_INTERVAL {
-                match png_save::save(&fb, "trofeo_screen") {
-                    Ok(p) => println!("Tangkapan layar disimpan: {}", p.display()),
-                    Err(e) => eprintln!("Gagal menyimpan tangkapan layar: {e}"),
-                }
+                png_save::save_async(&fb, "trofeo_screen");
                 last_snap = Instant::now();
             }
         }
 
-        // Tangkap frame berikutnya dari DXGI (timeout 100ms)
-        let capture_result = session.acquire_next_frame(100, &mut fb);
+        let timeout = idle_frame_time.as_millis().clamp(1, 100) as u32;
+        let capture_result = session.acquire_next_frame(timeout, &mut fb);
 
         let (send, interval) = match capture_result {
             Ok(CaptureResult::NewFrame) => {
                 has_frame = true;
-                rotated = match config.rotation {
-                    Rotation::Deg90 => Some(fb.rotated_270()),
-                    Rotation::Deg270 => Some(fb.rotated_90()),
-                    _ => None,
-                };
                 (true, active_frame_time)
             }
-            Ok(CaptureResult::Timeout) => {
-                (has_frame && matches!(&lcd, Screen::Hid(_)), idle_frame_time)
-            }
+            Ok(CaptureResult::Timeout) => (has_frame && lcd.needs_refresh(), idle_frame_time),
             Ok(CaptureResult::NeedsReinit) => {
-                eprintln!("Mode monitor berubah atau akses terputus. Menginisialisasi ulang capture...");
+                eprintln!(
+                    "Mode monitor berubah atau akses terputus. Menginisialisasi ulang capture..."
+                );
                 std::thread::sleep(Duration::from_millis(500));
-                if let Ok(new_sess) = DxgiSession::for_resolution(Some(display_idx), capture_size) {
-                    session = new_sess;
-                    has_frame = false;
-                    println!("Capture berhasil diinisialisasi ulang.");
-                }
+                session = session.reopen()?;
+                has_frame = false;
                 continue;
             }
             Err(e) => {
@@ -296,11 +304,7 @@ fn main() -> Result<()> {
             }
         };
         if send {
-            let image = rotated.as_ref().unwrap_or(&fb);
-            if let Err(e) = lcd.send_framebuffer(image, config.quality, config.rotation) {
-                eprintln!("LCD frame transfer failed: {e}");
-                std::thread::sleep(Duration::from_millis(200));
-            }
+            lcd.present(&fb, config.quality, config.rotation)?;
         }
         std::thread::sleep(interval.saturating_sub(frame_start.elapsed()));
     }

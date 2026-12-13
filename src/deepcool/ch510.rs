@@ -1,7 +1,7 @@
 //! Driver display untuk CH510 MESH DIGITAL.
 
 use super::{DeepCpu, Gpu, Mode};
-use hidapi::HidApi;
+use hidapi::HidDevice;
 use std::{thread::sleep, time::Duration};
 
 pub const DEFAULT_MODE: Mode = Mode::Cpu;
@@ -33,13 +33,7 @@ impl Display {
         }
     }
 
-    pub fn run(&self, api: &HidApi, vid: u16, pid: u16) {
-        // Connect to device
-        let device = match api.open(vid, pid) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-
+    pub fn run(&self, device: &HidDevice) -> anyhow::Result<()> {
         // Display warning if a required module is missing
         match self.mode {
             Mode::Cpu => self.cpu.warn_temp(),
@@ -80,7 +74,7 @@ impl Display {
                 }
                 _ => "".to_owned(),
             };
-            device.write(message.as_bytes()).unwrap();
+            super::write_report(device, message.as_bytes())?;
         }
     }
 }

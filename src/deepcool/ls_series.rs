@@ -1,8 +1,11 @@
 //! Driver display untuk LS Series: LS520 SE / LS720 SE DIGITAL.
 
 use super::{DeepCpu, Mode, AUTO_MODE_INTERVAL};
-use hidapi::HidApi;
-use std::{thread::sleep, time::{Duration, Instant}};
+use hidapi::HidDevice;
+use std::{
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 pub const DEFAULT_MODE: Mode = Mode::CpuTemperature;
 pub const TEMP_LIMIT_C: u8 = 90;
@@ -36,13 +39,7 @@ impl Display {
         }
     }
 
-    pub fn run(&self, api: &HidApi, vid: u16, pid: u16) {
-        // Connect to device
-        let device = match api.open(vid, pid) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-
+    pub fn run(&self, device: &HidDevice) -> anyhow::Result<()> {
         // Display warning if a required module is missing
         self.cpu.warn_temp();
         self.cpu.warn_rapl();
@@ -53,9 +50,9 @@ impl Display {
 
         // Init sequence
         {
-            let mut init_data = data.clone();
+            let mut init_data = data;
             init_data[1] = 170;
-            device.write(&init_data).unwrap();
+            super::write_report(device, &init_data)?;
         }
 
         // Display loop
@@ -65,12 +62,18 @@ impl Display {
                 let mut mode = Mode::CpuTemperature;
                 loop {
                     // Initial update
-                    device.write(&self.status_message(&data, &mode, initial_update)).unwrap();
+                    super::write_report(
+                        device,
+                        &self.status_message(&data, &mode, initial_update),
+                    )?;
 
                     // Update until timeout
                     let timeout = Instant::now() + AUTO_MODE_INTERVAL;
                     while Instant::now() + self.update < timeout {
-                        device.write(&self.status_message(&data, &mode, self.update)).unwrap();
+                        super::write_report(
+                            device,
+                            &self.status_message(&data, &mode, self.update),
+                        )?;
                     }
 
                     // Make the next initial update faster to fit the timeframe
@@ -85,19 +88,23 @@ impl Display {
                 }
             }
             _ => loop {
-                device.write(&self.status_message(&data, &self.mode, self.update)).unwrap();
-            }
+                super::write_report(device, &self.status_message(&data, &self.mode, self.update))?;
+            },
         }
     }
 
     /// Reads the CPU status information and returns the data packet.
     fn status_message(&self, inital_data: &[u8; 64], mode: &Mode, update: Duration) -> [u8; 64] {
         // Clone the data packet
-        let mut data = inital_data.clone();
+        let mut data = *inital_data;
 
         // Read CPU utilization & energy consumption (if needed)
         let cpu_instant = self.cpu.read_instant();
-        let cpu_energy = if mode == &Mode::CpuPower { self.cpu.read_energy() } else { 0 };
+        let cpu_energy = if mode == &Mode::CpuPower {
+            self.cpu.read_energy()
+        } else {
+            None
+        };
 
         // Wait
         sleep(update);
@@ -115,7 +122,7 @@ impl Display {
                 data[5] = temp % 10;
             }
             Mode::CpuPower => {
-                let power = self.cpu.get_power(cpu_energy, update.as_millis() as u64);
+                let power = self.cpu.get_power(cpu_energy);
                 data[1] = 76;
                 data[3] = (power / 100) as u8;
                 data[4] = (power % 100 / 10) as u8;
@@ -124,9 +131,19 @@ impl Display {
             _ => (),
         }
         // Status bar
-        data[2] = if usage < 15 { 1 } else { (usage as f32 / 10.0).round() as u8 };
+        data[2] = if usage < 15 {
+            1
+        } else {
+            (usage as f32 / 10.0).round() as u8
+        };
         // Alarm
-        data[6] = (self.alarm && temp >= if self.fahrenheit { TEMP_LIMIT_F } else { TEMP_LIMIT_C }) as u8;
+        data[6] = (self.alarm
+            && temp
+                >= if self.fahrenheit {
+                    TEMP_LIMIT_F
+                } else {
+                    TEMP_LIMIT_C
+                }) as u8;
 
         data
     }

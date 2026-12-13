@@ -21,8 +21,8 @@
 mod imp {
     use windows::core::w;
     use windows::Win32::System::Performance::{
-        PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
-        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
     };
 
     pub struct GpuMonitor {
@@ -33,6 +33,14 @@ mod imp {
         // Counter tipe rate/utilization PDH butuh minimal 2 sample sebelum
         // nilainya valid — sample pertama selalu dibuang.
         primed: bool,
+    }
+
+    impl Drop for GpuMonitor {
+        fn drop(&mut self) {
+            unsafe {
+                PdhCloseQuery(self.query);
+            }
+        }
     }
 
     impl GpuMonitor {
@@ -51,6 +59,7 @@ mod imp {
                 let path = w!(r"\GPU Engine(*)\Utilization Percentage");
                 let status = PdhAddEnglishCounterW(query, path, 0, &mut counter);
                 if status != 0 {
+                    PdhCloseQuery(query);
                     anyhow::bail!(
                         "PdhAddEnglishCounterW gagal (kode {status:#x}) — OS/driver mungkin \
                          tidak menyediakan counter 'GPU Engine' (butuh Windows 10 1803+ & WDDM 2.4+)"
@@ -95,8 +104,11 @@ mod imp {
                     return Ok(0.0);
                 }
 
-                let mut buffer: Vec<u8> = vec![0u8; buffer_size as usize];
-                let items_ptr = buffer.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                // PDH writes an aligned array followed by the counter names.
+                let count = (buffer_size as usize)
+                    .div_ceil(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
+                let mut buffer = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); count];
+                let items_ptr = buffer.as_mut_ptr();
                 let status = PdhGetFormattedCounterArrayW(
                     self.counter,
                     PDH_FMT_DOUBLE,
@@ -108,10 +120,12 @@ mod imp {
                     anyhow::bail!("PdhGetFormattedCounterArrayW gagal (kode {status:#x})");
                 }
 
-                let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
+                let items = buffer
+                    .get(..item_count as usize)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid PDH counter count"))?;
                 let mut total = 0.0f64;
                 for item in items {
-                    if item.szName.is_null() {
+                    if item.szName.is_null() || item.FmtValue.CStatus > 1 {
                         continue;
                     }
                     let name = item.szName.to_string().unwrap_or_default();
@@ -130,13 +144,64 @@ mod imp {
     use std::fs;
     use std::path::PathBuf;
 
+    // Select once so hwmon and load always refer to the same DRM device.
+    pub(crate) fn selected_device() -> Option<&'static PathBuf> {
+        static SELECTED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        SELECTED
+            .get_or_init(|| select(std::path::Path::new("/sys/class/drm")))
+            .as_ref()
+    }
+    fn select(root: &std::path::Path) -> Option<PathBuf> {
+        fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()?.strip_prefix("card")?.parse::<u32>().ok()?;
+                let device = entry.path().join("device");
+                if !fs::read_to_string(device.join("vendor"))
+                    .ok()?
+                    .trim()
+                    .eq_ignore_ascii_case("0x1002")
+                {
+                    return None;
+                }
+                device.canonicalize().ok()
+            })
+            .min_by_key(|p| {
+                (
+                    !p.join("gpu_busy_percent").exists(),
+                    !p.join("hwmon").exists(),
+                    p.clone(),
+                )
+            })
+    }
+    #[test]
+    fn prefer_one_adapter_with_both_sensors() {
+        let root = std::env::temp_dir().join(format!("trofeo-drm-{}", std::process::id()));
+        for i in 0..3 {
+            let d = root.join(format!("card{i}/device"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("vendor"), "0x1002").unwrap();
+            if i != 0 {
+                fs::write(d.join("gpu_busy_percent"), "1").unwrap();
+            }
+            if i != 1 {
+                fs::create_dir_all(d.join("hwmon")).unwrap();
+            }
+        }
+        assert!(select(&root).unwrap().ends_with("card2/device"));
+        fs::remove_dir_all(root).unwrap();
+    }
     pub struct GpuMonitor {
         busy_path: Option<PathBuf>,
     }
 
     impl GpuMonitor {
         pub fn new() -> anyhow::Result<Self> {
-            let busy_path = find_amd_gpu_busy_path();
+            let busy_path = selected_device()
+                .map(|p| p.join("gpu_busy_percent"))
+                .filter(|p| p.exists());
             if busy_path.is_none() {
                 eprintln!(
                     "PERINGATAN: GPU usage tidak tersedia — tidak ketemu \
@@ -150,39 +215,13 @@ mod imp {
         /// Total pemakaian GPU (0.0-100.0) — sudah dihitung langsung oleh
         /// driver kernel amdgpu, tinggal dibaca.
         pub fn sample(&mut self) -> anyhow::Result<f32> {
-            let Some(path) = &self.busy_path else {
-                return Ok(0.0);
-            };
-            let text = fs::read_to_string(path).unwrap_or_default();
-            let pct: f32 = text.trim().parse().unwrap_or(0.0);
+            let path = self
+                .busy_path
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no GPU usage sensor"))?;
+            let pct: f32 = fs::read_to_string(path)?.trim().parse()?;
             Ok(pct.clamp(0.0, 100.0))
         }
-    }
-
-    /// Cari `/sys/class/drm/cardN/device/gpu_busy_percent` untuk card dengan
-    /// PCI vendor ID `0x1002` (AMD/ATI). Melewati entry semacam
-    /// "cardN-HDMI-A-1" (itu koneksi display, bukan device GPU itu sendiri).
-    fn find_amd_gpu_busy_path() -> Option<PathBuf> {
-        let entries = fs::read_dir("/sys/class/drm").ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Some(suffix) = name.strip_prefix("card") else { continue };
-            if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-
-            let device_dir = entry.path().join("device");
-            if let Ok(vendor) = fs::read_to_string(device_dir.join("vendor")) {
-                if vendor.trim().eq_ignore_ascii_case("0x1002") {
-                    let busy_path = device_dir.join("gpu_busy_percent");
-                    if busy_path.exists() {
-                        return Some(busy_path);
-                    }
-                }
-            }
-        }
-        None
     }
 }
 
@@ -209,12 +248,11 @@ mod imp {
         }
 
         pub fn sample(&mut self) -> anyhow::Result<f32> {
-            if !self.supported {
-                return Ok(0.0);
-            }
-            Ok(crate::amd_gpu_macos::read()
+            anyhow::ensure!(self.supported, "GPU unavailable");
+            crate::amd_gpu_macos::read()
                 .and_then(|s| s.activity_pct)
-                .unwrap_or(0) as f32)
+                .map(|pct| pct as f32)
+                .ok_or_else(|| anyhow::anyhow!("GPU usage unavailable"))
         }
     }
 }
@@ -236,3 +274,6 @@ mod imp {
 }
 
 pub use imp::GpuMonitor;
+
+#[cfg(target_os = "linux")]
+pub(crate) use imp::selected_device;

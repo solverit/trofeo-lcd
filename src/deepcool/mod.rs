@@ -57,7 +57,8 @@ pub const CH510_PRODUCT_ID: u16 = 4352;
 /// setiap interval ini.
 pub const AUTO_MODE_INTERVAL: Duration = Duration::from_millis(5000);
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone)]
+#[allow(dead_code)] // Modes supported by the device drivers, only defaults exposed by CLI.
 pub enum Mode {
     Default,
     Auto,
@@ -115,31 +116,11 @@ impl Mode {
     }
 }
 
-impl Clone for Mode {
-    fn clone(&self) -> Self {
-        match self {
-            Mode::Default => Mode::Default,
-            Mode::Auto => Mode::Auto,
-            Mode::CpuTemperature => Mode::CpuTemperature,
-            Mode::CpuUsage => Mode::CpuUsage,
-            Mode::CpuPower => Mode::CpuPower,
-            Mode::CpuFrequency => Mode::CpuFrequency,
-            Mode::CpuFan => Mode::CpuFan,
-            Mode::GpuTemperature => Mode::GpuTemperature,
-            Mode::GpuUsage => Mode::GpuUsage,
-            Mode::GpuPower => Mode::GpuPower,
-            Mode::Cpu => Mode::Cpu,
-            Mode::Gpu => Mode::Gpu,
-            Mode::Psu => Mode::Psu,
-        }
-    }
-}
-
 /// Pena suhu/usage/power/frekuensi CPU untuk driver device DeepCool, yang
 /// menyambungkan ke sensor milik trofeo-lcd (`CpuSensor`, `CpuFreq`, sysinfo).
 ///
 /// Tiap method meniru API `Cpu` di proyek deepcool (`get_temp(fahrenheit)`,
-/// `read_energy()`, `get_power(prev, delta_ms)`, `get_usage(instant)`,
+/// `read_energy()`, `get_power(prev)`, `get_usage(instant)`,
 /// `get_frequency()`), agar driver-device bisa di-port nyaris tapa perubahan.
 pub struct DeepCpu {
     sensor: Arc<Mutex<CpuSensor>>,
@@ -192,14 +173,19 @@ impl DeepCpu {
     }
 
     /// Snapshot counter energi kumulatif — pasangannya `get_power()`.
-    pub fn read_energy(&self) -> u64 {
-        self.sensor.lock().ok().map(|s| s.sample_energy()).unwrap_or(0)
+    pub fn read_energy(&self) -> Option<crate::cpu_sensor::EnergySample> {
+        self.sensor.lock().ok().and_then(|s| s.energy_reading())
     }
 
     /// Rata-rata power draw paket CPU (Watt) sejak `prev_energy` diambil,
-    /// `delta_ms` milidetik yang lalu. `0` kalau sensor tidak tersedia.
-    pub fn get_power(&self, prev_energy: u64, delta_ms: u64) -> u16 {
-        match self.sensor.lock().ok().and_then(|s| s.calc_power_watts(prev_energy, delta_ms)) {
+    /// Elapsed time is measured alongside the energy counter.
+    pub fn get_power(&self, prev_energy: Option<crate::cpu_sensor::EnergySample>) -> u16 {
+        match self
+            .sensor
+            .lock()
+            .ok()
+            .and_then(|s| s.watts_between(prev_energy, s.energy_reading()))
+        {
             Some(w) => (w.round() as i64).clamp(0, i64::from(u16::MAX)) as u16,
             None => 0,
         }
@@ -216,7 +202,12 @@ impl DeepCpu {
     /// Warning satu kali kalau sensor suhu CPU tidak tersedia (jangan spam
     /// tiap reconnect).
     pub fn warn_temp(&self) {
-        let available = self.sensor.lock().ok().and_then(|s| s.get_temp_c()).is_some();
+        let available = self
+            .sensor
+            .lock()
+            .ok()
+            .and_then(|s| s.get_temp_c())
+            .is_some();
         if !available && !self.temp_warned.swap(true, Ordering::Relaxed) {
             eprintln!(
                 "DeepCool: sensor suhu CPU tidak tersedia (PawnIO/driver), layar \
@@ -227,7 +218,15 @@ impl DeepCpu {
 
     /// Warning satu kali kalau sensor power CPU tidak tersedia.
     pub fn warn_rapl(&self) {
-        let available = self.sensor.lock().ok().and_then(|s| s.calc_power_watts(0, 500)).is_some();
+        let available = self
+            .sensor
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.sample_energy()
+                    .or_else(|| s.calc_power_watts(None, None, 500).map(|_| 0))
+            })
+            .is_some();
         if !available && !self.power_warned.swap(true, Ordering::Relaxed) {
             eprintln!(
                 "DeepCool: sensor power CPU tidak tersedia (PawnIO/driver RAPL), \
@@ -237,30 +236,99 @@ impl DeepCpu {
     }
 }
 
-/// Stub GPU — di proyek deepcool, monitor GPU memang belum diimplementasikan
-/// (hanya casing saja yang memakainya, dan di semua-nya 0). Dipertahankan
-/// supaya driver CH/LP series bisa di-port tanpa perubahan berarti.
-pub struct Gpu;
-
+/// Reuse the local sampler. A remote-only view opens a GPU reader lazily
+/// only if a connected DeepCool model actually requests GPU measurements.
+pub struct Gpu {
+    feed: Option<crate::sensors::Feed>,
+    reader: RefCell<Option<crate::sensors::GpuSource>>,
+    last: std::cell::Cell<Option<(std::time::Instant, Option<f32>, crate::sensors::Gpu)>>,
+}
 impl Gpu {
-    pub fn get_temp(&self, _fahrenheit: bool) -> u8 {
-        0
-    }
-    pub fn get_usage(&self) -> u8 {
-        0
-    }
-    pub fn get_power(&self) -> u16 {
-        0
-    }
-    pub fn get_frequency(&self) -> u16 {
-        0
-    }
-    pub fn warn_missing(&self) {
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            eprintln!("DeepCool: monitor GPU tidak diimplementasikan, bagian GPU di casing akan 0.");
+    fn new(feed: Option<crate::sensors::Feed>) -> Self {
+        Self {
+            feed,
+            reader: RefCell::default(),
+            last: std::cell::Cell::new(None),
         }
     }
+    fn sample(&self) -> (Option<f32>, crate::sensors::Gpu) {
+        if let Some((at, pct, gpu)) = self.last.get() {
+            if at.elapsed() < Duration::from_millis(75) {
+                return (pct, gpu);
+            }
+        }
+        let (pct, gpu) = if let Some(feed) = &self.feed {
+            let readings = feed.latest().readings;
+            (readings.gpu_percent, readings.gpu)
+        } else {
+            self.reader
+                .borrow_mut()
+                .get_or_insert_with(crate::sensors::GpuSource::new)
+                .sample()
+        };
+        self.last.set(Some((std::time::Instant::now(), pct, gpu)));
+        (pct, gpu)
+    }
+    pub fn get_temp(&self, fahrenheit: bool) -> u8 {
+        self.sample()
+            .1
+            .temperature_c
+            .map(|c| {
+                if fahrenheit {
+                    (c as f32 * 1.8 + 32.).round() as u8
+                } else {
+                    c.clamp(0, 255) as u8
+                }
+            })
+            .unwrap_or_default()
+    }
+    pub fn get_usage(&self) -> u8 {
+        self.sample().0.unwrap_or_default().round().clamp(0., 99.) as u8
+    }
+    pub fn get_power(&self) -> u16 {
+        self.sample()
+            .1
+            .power_w
+            .unwrap_or_default()
+            .clamp(0, u16::MAX as i32) as u16
+    }
+    pub fn get_frequency(&self) -> u16 {
+        self.sample().1.frequency_mhz.unwrap_or_default()
+    }
+    pub fn warn_missing(&self) {
+        let (load, gpu) = self.sample();
+        if self.feed.is_none()
+            && load.is_none()
+            && gpu.temperature_c.is_none()
+            && gpu.power_w.is_none()
+        {
+            eprintln!("DeepCool: GPU readings unavailable. Missing fields are encoded as zero.");
+        }
+    }
+}
+
+#[test]
+fn gpu_packet_values_are_converted_only_at_output() {
+    let gpu = Gpu::new(None);
+    gpu.last.set(Some((
+        std::time::Instant::now(),
+        Some(80.),
+        crate::sensors::Gpu {
+            temperature_c: Some(50),
+            power_w: Some(135),
+            frequency_mhz: Some(1200),
+            ..Default::default()
+        },
+    )));
+    assert_eq!(
+        (
+            gpu.get_temp(true),
+            gpu.get_usage(),
+            gpu.get_power(),
+            gpu.get_frequency()
+        ),
+        (122, 80, 135, 1200)
+    );
 }
 
 /// Opsi thread integrasi DeepCool (lihat `spawn`).
@@ -272,7 +340,7 @@ pub struct Options {
 /// Jalankan driver DeepCool di thread background. Program utama (Trofeo LCD)
 /// tidak tergantung sama sekali pada thread ini: kalau device tidak ketemu,
 /// cuma mencoba lagi beberapa detik kemudian.
-pub fn spawn(sensor: Arc<Mutex<CpuSensor>>, opts: Options) {
+pub fn spawn(sensor: Arc<Mutex<CpuSensor>>, feed: Option<crate::sensors::Feed>, opts: Options) {
     std::thread::Builder::new()
         .name("deepcool".to_string())
         .spawn(move || {
@@ -287,109 +355,111 @@ pub fn spawn(sensor: Arc<Mutex<CpuSensor>>, opts: Options) {
                     }
                 };
 
-                // Cari device DeepCool: vendor default, atau casing CH510.
-                let mut product_id: u16 = 0;
-                for device in api.device_list() {
-                    if device.vendor_id() == DEFAULT_VENDOR_ID {
-                        product_id = device.product_id();
-                        break;
-                    } else if device.vendor_id() == CH510_VENDOR_ID
-                        && device.product_id() == CH510_PRODUCT_ID
-                    {
-                        product_id = device.product_id();
-                        break;
+                for info in api.device_list() {
+                    if let Err(error) = drive(&api, info, &sensor, &feed, update) {
+                        eprintln!(
+                            "DeepCool {:04x}:{:04x}: {error}",
+                            info.vendor_id(),
+                            info.product_id()
+                        );
                     }
                 }
-                if product_id == 0 {
-                    std::thread::sleep(Duration::from_secs(5));
-                    continue;
-                }
-
-                // Driver device memakai `.unwrap()` pada `device.write()` —
-                // kalau device tercabut, panic terjadi; catch di sini supaya
-                // loop bisa mencoba lagi (bukan thread mati diam-diam).
-                let cpu = DeepCpu::new(Arc::clone(&sensor));
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match product_id {
-                        // AK Series (AK400/500/620 DIGITAL...)
-                        1..=4 => {
-                            let mut d = ak_series::Display::new(
-                                cpu, &Mode::Default,
-                                update, false, false,
-                            );
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // LS Series (LS520 SE / LS720 SE DIGITAL)
-                        6 => {
-                            let d = ls_series::Display::new(
-                                cpu, &Mode::Default, update, false, false,
-                            );
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // AG Series (AG300/400/500/620 DIGITAL)
-                        8 => {
-                            let d = ag_series::Display::new(cpu, &Mode::Default, update, false);
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // LD Series (LD240/LD360)
-                        10 => {
-                            let d = ld_series::Display::new(cpu, update, false, false);
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // LP Series (LP240/LP360)
-                        12 => {
-                            let d = lp_series::Display::new(
-                                cpu, Gpu,
-                                &Mode::Default, &Mode::Default, update, false, 0,
-                            );
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // LQ Series, ASSASSIN IV, AK G2 Series, AK700
-                        13 | 15 | 31 | 41 | 42 | 43 | 44 => {
-                            let d = lq_series::Display::new(cpu, update, false);
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // AK400 PRO
-                        16 => {
-                            let d = ak400_pro::Display::new(cpu, update, false);
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // AK500 / AK620 PRO
-                        17 | 18 => {
-                            let d = ak620_pro::Display::new(cpu, update, false);
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // CH170 | CH270 | CH690
-                        19 | 22 | 27 => {
-                            let d = ch_series_gen2::Display::new(
-                                cpu, Gpu, &Mode::Default, update, false,
-                            );
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // CH Series & MORPHEUS
-                        5 | 7 | 21 => {
-                            let d = ch_series::Display::new(
-                                cpu, Gpu, &Mode::Default, &Mode::Default, update, false,
-                            );
-                            d.run(&api, DEFAULT_VENDOR_ID, product_id);
-                        }
-                        // CH510 MESH DIGITAL
-                        CH510_PRODUCT_ID => {
-                            let d = ch510::Display::new(cpu, Gpu, &Mode::Default, update, false);
-                            d.run(&api, CH510_VENDOR_ID, product_id);
-                        }
-                        _ => {
-                            eprintln!(
-                                "DeepCool: device terdeteksi (PID {product_id}) tapi belum \
-                                 didukung program ini — mencoba lagi nanti."
-                            );
-                        }
-                    }
-                }));
-                std::mem::drop(result);
-                eprintln!("DeepCool: device tercabut/gagal, mencari lagi...");
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_secs(5));
             }
         })
         .ok();
+}
+
+fn write_report(device: &hidapi::HidDevice, data: &[u8]) -> anyhow::Result<()> {
+    let n = device.write(data)?;
+    anyhow::ensure!(
+        n == data.len(),
+        "incomplete HID report ({n}/{})",
+        data.len()
+    );
+    Ok(())
+}
+
+fn drive(
+    api: &HidApi,
+    info: &hidapi::DeviceInfo,
+    sensor: &Arc<Mutex<CpuSensor>>,
+    feed: &Option<crate::sensors::Feed>,
+    update: Duration,
+) -> anyhow::Result<()> {
+    let gpu = || Gpu::new(feed.clone());
+    let cpu = || DeepCpu::new(Arc::clone(sensor));
+    match (info.vendor_id(), info.product_id()) {
+        // AK Series (AK400/500/620 DIGITAL...)
+        (DEFAULT_VENDOR_ID, 1..=4) => {
+            let mut d = ak_series::Display::new(cpu(), &Mode::Default, update, false, false);
+            d.run(&info.open_device(api)?)
+        }
+        // LS Series (LS520 SE / LS720 SE DIGITAL)
+        (DEFAULT_VENDOR_ID, 6) => {
+            let d = ls_series::Display::new(cpu(), &Mode::Default, update, false, false);
+            d.run(&info.open_device(api)?)
+        }
+        // AG Series (AG300/400/500/620 DIGITAL)
+        (DEFAULT_VENDOR_ID, 8) => {
+            let d = ag_series::Display::new(cpu(), &Mode::Default, update, false);
+            d.run(&info.open_device(api)?)
+        }
+        // LD Series (LD240/LD360)
+        (DEFAULT_VENDOR_ID, 10) => {
+            let d = ld_series::Display::new(cpu(), update, false, false);
+            d.run(&info.open_device(api)?)
+        }
+        // LP Series (LP240/LP360)
+        (DEFAULT_VENDOR_ID, 12) => {
+            let d = lp_series::Display::new(
+                cpu(),
+                gpu(),
+                &Mode::Default,
+                &Mode::Default,
+                update,
+                false,
+                0,
+            );
+            d.run(&info.open_device(api)?)
+        }
+        // LQ Series, ASSASSIN IV, AK G2 Series, AK700
+        (DEFAULT_VENDOR_ID, 13 | 15 | 31 | 41 | 42 | 43 | 44) => {
+            let d = lq_series::Display::new(cpu(), update, false);
+            d.run(&info.open_device(api)?)
+        }
+        // AK400 PRO
+        (DEFAULT_VENDOR_ID, 16) => {
+            let d = ak400_pro::Display::new(cpu(), update, false);
+            d.run(&info.open_device(api)?)
+        }
+        // AK500 / AK620 PRO
+        (DEFAULT_VENDOR_ID, 17 | 18) => {
+            let d = ak620_pro::Display::new(cpu(), update, false);
+            d.run(&info.open_device(api)?)
+        }
+        // CH170 | CH270 | CH690
+        (DEFAULT_VENDOR_ID, 19 | 22 | 27) => {
+            let d = ch_series_gen2::Display::new(cpu(), gpu(), &Mode::Default, update, false);
+            d.run(&info.open_device(api)?)
+        }
+        // CH Series & MORPHEUS
+        (DEFAULT_VENDOR_ID, 5 | 7 | 21) => {
+            let d = ch_series::Display::new(
+                cpu(),
+                gpu(),
+                &Mode::Default,
+                &Mode::Default,
+                update,
+                false,
+            );
+            d.run(&info.open_device(api)?)
+        }
+        // CH510 MESH DIGITAL
+        (CH510_VENDOR_ID, CH510_PRODUCT_ID) => {
+            let d = ch510::Display::new(cpu(), gpu(), &Mode::Default, update, false);
+            d.run(&info.open_device(api)?)
+        }
+        _ => Ok(()),
+    }
 }

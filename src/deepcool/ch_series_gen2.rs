@@ -1,8 +1,11 @@
 //! Driver display untuk CH Series Gen 2: CH170/CH270/CH690 DIGITAL.
 
 use super::{DeepCpu, Gpu, Mode, AUTO_MODE_INTERVAL};
-use hidapi::HidApi;
-use std::{thread::sleep, time::{Duration, Instant}};
+use hidapi::HidDevice;
+use std::{
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 pub const DEFAULT_MODE: Mode = Mode::CpuFrequency;
 
@@ -36,19 +39,15 @@ impl Display {
         }
     }
 
-    pub fn run(&self, api: &HidApi, vid: u16, pid: u16) {
-        // Connect to device
-        let device = match api.open(vid, pid) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-
+    pub fn run(&self, device: &HidDevice) -> anyhow::Result<()> {
         // Display warning to address limitated display modes
         match self.mode {
             Mode::CpuFan => eprintln!("DeepCool: CPU fan speed monitoring is not yet supported"),
             Mode::Psu => eprintln!("DeepCool: PSU monitoring is not yet supported"),
             Mode::Auto => {
-                eprintln!("DeepCool: display mode \"auto\" only cycles between fully supported modes")
+                eprintln!(
+                    "DeepCool: display mode \"auto\" only cycles between fully supported modes"
+                )
             }
             _ => (),
         }
@@ -79,12 +78,18 @@ impl Display {
                 let mut mode = Mode::CpuFrequency;
                 loop {
                     // Initial update
-                    device.write(&self.status_message(&data, &mode, initial_update)).unwrap();
+                    super::write_report(
+                        device,
+                        &self.status_message(&data, &mode, initial_update),
+                    )?;
 
                     // Update until timeout
                     let timeout = Instant::now() + AUTO_MODE_INTERVAL;
                     while Instant::now() + self.update < timeout {
-                        device.write(&self.status_message(&data, &mode, self.update)).unwrap();
+                        super::write_report(
+                            device,
+                            &self.status_message(&data, &mode, self.update),
+                        )?;
                     }
 
                     // Make the next initial update faster to fit the timeframe
@@ -99,15 +104,15 @@ impl Display {
                 }
             }
             _ => loop {
-                device.write(&self.status_message(&data, &self.mode, self.update)).unwrap();
-            }
+                super::write_report(device, &self.status_message(&data, &self.mode, self.update))?;
+            },
         }
     }
 
     /// Reads the system status information and returns the data packet.
     fn status_message(&self, inital_data: &[u8; 64], mode: &Mode, update: Duration) -> [u8; 64] {
         // Clone the data packet
-        let mut data = inital_data.clone();
+        let mut data = *inital_data;
 
         // Set the display mode
         data[6] = match mode {
@@ -129,7 +134,7 @@ impl Display {
                 sleep(update);
 
                 // Power consumption
-                let power = (self.cpu.get_power(cpu_energy, update.as_millis() as u64)).to_be_bytes();
+                let power = (self.cpu.get_power(cpu_energy)).to_be_bytes();
                 data[7] = power[0];
                 data[8] = power[1];
 

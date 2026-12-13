@@ -1,8 +1,11 @@
 //! Driver display untuk AG Series: AG300/400/500/620 DIGITAL.
 
 use super::{DeepCpu, Mode, AUTO_MODE_INTERVAL};
-use hidapi::HidApi;
-use std::{thread::sleep, time::{Duration, Instant}};
+use hidapi::HidDevice;
+use std::{
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 pub const DEFAULT_MODE: Mode = Mode::CpuTemperature;
 pub const TEMP_LIMIT_C: u8 = 90;
@@ -33,13 +36,7 @@ impl Display {
         }
     }
 
-    pub fn run(&self, api: &HidApi, vid: u16, pid: u16) {
-        // Connect to device
-        let device = match api.open(vid, pid) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-
+    pub fn run(&self, device: &HidDevice) -> anyhow::Result<()> {
         // Display warning if a required module is missing
         self.cpu.warn_temp();
 
@@ -54,12 +51,18 @@ impl Display {
                 let mut mode = Mode::CpuTemperature;
                 loop {
                     // Initial update
-                    device.write(&self.status_message(&data, &mode, initial_update)).unwrap();
+                    super::write_report(
+                        device,
+                        &self.status_message(&data, &mode, initial_update),
+                    )?;
 
                     // Update until timeout
                     let timeout = Instant::now() + AUTO_MODE_INTERVAL;
                     while Instant::now() + self.update < timeout {
-                        device.write(&self.status_message(&data, &mode, self.update)).unwrap();
+                        super::write_report(
+                            device,
+                            &self.status_message(&data, &mode, self.update),
+                        )?;
                     }
 
                     // Make the next initial update faster to fit the timeframe
@@ -74,15 +77,15 @@ impl Display {
                 }
             }
             _ => loop {
-                device.write(&self.status_message(&data, &self.mode, self.update)).unwrap();
-            }
+                super::write_report(device, &self.status_message(&data, &self.mode, self.update))?;
+            },
         }
     }
 
     /// Reads the CPU status information and returns the data packet.
     fn status_message(&self, inital_data: &[u8; 64], mode: &Mode, update: Duration) -> [u8; 64] {
         // Clone the data packet
-        let mut data = inital_data.clone();
+        let mut data = *inital_data;
 
         if mode == &Mode::CpuUsage {
             // Read CPU utilization

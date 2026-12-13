@@ -28,8 +28,12 @@ mod imp {
     use std::time::Duration;
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-    use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
 
     pub struct AudioMonitor {
         endpoint_volume: IAudioEndpointVolume,
@@ -73,7 +77,7 @@ mod imp {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                loop {
+                while Arc::strong_count(&shared_clone) > 1 {
                     let title = query_now_playing().ok().flatten();
                     if let Ok(mut guard) = shared_clone.lock() {
                         *guard = title;
@@ -113,30 +117,93 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// Tidak perlu simpan koneksi apa pun — tiap `sample()` cuma spawn
-    /// proses `pactl` singkat (murah, dipanggil hanya tiap sysinfo refresh
-    /// interval, bukan tiap frame).
-    pub struct AudioMonitor;
+    // Never block the frame loop on a sound server or a subprocess.
+    struct Reading {
+        volume: f32,
+        muted: bool,
+        at: std::time::Instant,
+    }
+    pub struct AudioMonitor(Arc<Mutex<Option<Reading>>>);
 
     impl AudioMonitor {
         pub fn new() -> anyhow::Result<Self> {
-            Ok(Self)
+            let state = Arc::new(Mutex::new(None));
+            let handle = Arc::downgrade(&state);
+            std::thread::Builder::new()
+                .name("audio-volume".into())
+                .spawn(move || {
+                    while let Some(state) = handle.upgrade() {
+                        let reading = query_default_sink_volume()
+                            .and_then(|v| query_default_sink_muted().map(|m| (v, m)));
+                        *state.lock().unwrap() = reading.map(|(volume, muted)| Reading {
+                            volume,
+                            muted,
+                            at: std::time::Instant::now(),
+                        });
+                        std::thread::sleep(Duration::from_millis(if reading.is_some() {
+                            500
+                        } else {
+                            3000
+                        }));
+                    }
+                })?;
+            Ok(Self(state))
         }
 
-        /// `(volume_percent 0-100, muted)` lewat `pactl`.
         pub fn sample(&self) -> anyhow::Result<(f32, bool)> {
-            let volume = query_default_sink_volume().unwrap_or(0.0);
-            let muted = query_default_sink_muted().unwrap_or(false);
-            Ok((volume, muted))
+            self.0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|r| r.at.elapsed() < Duration::from_secs(3))
+                .map(|r| (r.volume, r.muted))
+                .ok_or_else(|| anyhow::anyhow!("volume unavailable"))
         }
     }
 
-    fn run_pactl(args: &[&str]) -> Option<String> {
-        let output = Command::new("pactl").args(args).output().ok()?;
-        if !output.status.success() {
-            return None;
+    #[test]
+    fn distinguishes_mute_zero_missing_and_expired() {
+        let monitor = AudioMonitor(Arc::new(Mutex::new(None)));
+        assert!(monitor.sample().is_err());
+        for muted in [true, false] {
+            *monitor.0.lock().unwrap() = Some(Reading {
+                volume: 0.,
+                muted,
+                at: std::time::Instant::now(),
+            });
+            assert_eq!(monitor.sample().unwrap(), (0., muted));
         }
-        String::from_utf8(output.stdout).ok()
+        monitor.0.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(4);
+        assert!(monitor.sample().is_err());
+    }
+
+    fn run_pactl(args: &[&str]) -> Option<String> {
+        use std::process::Stdio;
+        let mut child = Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + Duration::from_millis(750);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    return String::from_utf8(child.wait_with_output().ok()?.stdout).ok()
+                }
+                Ok(Some(_)) => return None,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
     }
 
     /// Parse baris keluaran `pactl get-sink-volume @DEFAULT_SINK@`, misalnya:
@@ -152,12 +219,10 @@ mod imp {
     /// Parse baris keluaran `pactl get-sink-mute @DEFAULT_SINK@`: "Mute: yes"/"Mute: no".
     fn query_default_sink_muted() -> Option<bool> {
         let text = run_pactl(&["get-sink-mute", "@DEFAULT_SINK@"])?.to_lowercase();
-        if text.contains("yes") {
-            Some(true)
-        } else if text.contains("no") {
-            Some(false)
-        } else {
-            None
+        match text.split_whitespace().last()? {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
         }
     }
 
@@ -173,7 +238,7 @@ mod imp {
             .name("now-playing-mpris".into())
             .spawn(move || {
                 let mut warned_missing = false;
-                loop {
+                while Arc::strong_count(&shared_clone) > 1 {
                     match query_now_playing() {
                         Ok(title) => {
                             if let Ok(mut guard) = shared_clone.lock() {
@@ -250,10 +315,10 @@ mod imp {
 mod imp {
     use super::SharedNowPlaying;
     use objc2_core_audio::{
-        kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, kAudioDevicePropertyVolumeScalar,
-        kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
-        kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, AudioObjectGetPropertyData,
-        AudioObjectID, AudioObjectPropertyAddress,
+        kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput,
+        kAudioDevicePropertyVolumeScalar, kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+        AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
     };
     use std::ptr::NonNull;
     use std::sync::{Arc, Mutex};
@@ -337,11 +402,7 @@ mod imp {
 
     /// Baca satu properti numerik dari device. `T` harus tipe POD sederhana
     /// (`f32` untuk scalar volume, `u32` untuk mute).
-    fn read_scalar<T: Copy>(
-        device: AudioObjectID,
-        selector: u32,
-        scope: u32,
-    ) -> anyhow::Result<T> {
+    fn read_scalar<T: Copy>(device: AudioObjectID, selector: u32, scope: u32) -> anyhow::Result<T> {
         let mut value: T = unsafe { std::mem::zeroed() };
         let mut size = std::mem::size_of::<T>() as u32;
         let addr = AudioObjectPropertyAddress {
@@ -408,7 +469,7 @@ mod imp {
             .name("now-playing-applescript".into())
             .spawn(move || {
                 let mut warned = false;
-                loop {
+                while Arc::strong_count(&shared_clone) > 1 {
                     match query_music(&mut Command::new("osascript")) {
                         Ok(raw) => {
                             if let Ok(mut guard) = shared_clone.lock() {
@@ -520,9 +581,7 @@ mod imp {
         #[ignore]
         fn reads_master_volume() {
             let mon = AudioMonitor::new().expect("AudioMonitor::new");
-            let (pct, muted) = mon
-                .sample()
-                .expect("sample harus berhasil, bukan N/A");
+            let (pct, muted) = mon.sample().expect("sample harus berhasil, bukan N/A");
             println!("volume terbaca = {pct:.1}%  muted = {muted}");
             assert!(
                 (0.0..=100.0).contains(&pct),

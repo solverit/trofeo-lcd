@@ -31,7 +31,9 @@ mod imp {
 
     use windows::core::PCSTR;
     use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
     // === Tipe dari adl_structures.h ===
 
@@ -154,7 +156,11 @@ mod imp {
             // Load DLL (ada di PATH setelah driver Radeon ter-install)
             let dll = CString::new("atiadlxx.dll").ok()?;
             let module = unsafe {
-                LoadLibraryA(PCSTR(dll.as_ptr() as *const u8))
+                LoadLibraryExA(
+                    PCSTR(dll.as_ptr().cast()),
+                    None,
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
             }
             .ok()?;
             if module.is_invalid() {
@@ -164,8 +170,10 @@ mod imp {
             unsafe {
                 // --- ADL v1: hanya buat enumerasi adapter, lalu kita destroy ---
                 let create1 = resolve::<AdlMainControlCreateFn>(module, "ADL_Main_Control_Create")?;
-                let get_num = resolve::<AdlAdaptersGetFn>(module, "ADL_Adapter_NumberOfAdapters_Get")?;
-                let get_info = resolve::<AdlAdapterInfoGetFn>(module, "ADL_Adapter_AdapterInfo_Get")?;
+                let get_num =
+                    resolve::<AdlAdaptersGetFn>(module, "ADL_Adapter_NumberOfAdapters_Get")?;
+                let get_info =
+                    resolve::<AdlAdapterInfoGetFn>(module, "ADL_Adapter_AdapterInfo_Get")?;
 
                 if create1(adl_malloc, 1) != 0 {
                     return None;
@@ -201,8 +209,7 @@ mod imp {
                 // --- ADL2: untuk PMLog query berulang kali ---
                 let create2 =
                     resolve::<AdlMainControlCreate2Fn>(module, "ADL2_Main_Control_Create")?;
-                let query_fn =
-                    resolve::<AdlPMLogQueryFn>(module, "ADL2_New_QueryPMLogData_Get")?;
+                let query_fn = resolve::<AdlPMLogQueryFn>(module, "ADL2_New_QueryPMLogData_Get")?;
                 let destroy2_fn =
                     resolve::<AdlMainControlDestroy2Fn>(module, "ADL2_Main_Control_Destroy");
 
@@ -216,13 +223,8 @@ mod imp {
                 // ada (driver lama), `frame_metrics_get_fn` tetap `None` dan
                 // `sample()` otomatis melaporkan fps sebagai N/A. Tidak
                 // mempengaruhi sensor PMLog yang sudah jalan di atas.
-                let (frame_metrics_get_fn, frame_metrics_stop_fn) = (|| -> Option<(
-                    AdlFrameMetricsGetFn,
-                    AdlFrameMetricsStopFn,
-                )> {
-                    // Closure = scope baru: blok `unsafe` di fungsi luar TIDAK
-                    // otomatis berlaku di sini, jadi perlu diulang eksplisit.
-                    unsafe {
+                let (frame_metrics_get_fn, frame_metrics_stop_fn) =
+                    (|| -> Option<(AdlFrameMetricsGetFn, AdlFrameMetricsStopFn)> {
                         let caps_fn = resolve::<AdlFrameMetricsCapsFn>(
                             module,
                             "ADL2_Adapter_FrameMetrics_Caps",
@@ -248,9 +250,8 @@ mod imp {
                             return None;
                         }
                         Some((get_fn, stop_fn))
-                    }
-                })()
-                .map_or((None, None), |(g, s)| (Some(g), Some(s)));
+                    })()
+                    .map_or((None, None), |(g, s)| (Some(g), Some(s)));
 
                 Some(GpuAmdInner {
                     query_fn,
@@ -264,8 +265,10 @@ mod imp {
         }
 
         pub(super) fn sample(&self) -> super::GpuAmdData {
-            let mut output = AdlPMLogDataOutput::default();
-            output.size = std::mem::size_of::<AdlPMLogDataOutput>() as c_int;
+            let mut output = AdlPMLogDataOutput {
+                size: std::mem::size_of::<AdlPMLogDataOutput>() as c_int,
+                ..Default::default()
+            };
 
             let status = unsafe { (self.query_fn)(self.context, self.adapter_index, &mut output) };
             if status != 0 {
@@ -275,7 +278,11 @@ mod imp {
             // Baca nilai sensor — return None kalau `supported` == 0
             let get = |idx: usize| -> Option<i32> {
                 let s = output.sensors[idx];
-                if s.supported != 0 { Some(s.value) } else { None }
+                if s.supported != 0 {
+                    Some(s.value)
+                } else {
+                    None
+                }
             };
 
             // Fullscreen FPS: `None` kalau FrameMetrics tidak didukung/gagal
@@ -283,8 +290,7 @@ mod imp {
             // tidak ada game exclusive-fullscreen yang sedang berjalan).
             let fps = self.frame_metrics_get_fn.and_then(|get_fn| {
                 let mut value: f32 = -1.0;
-                let status =
-                    unsafe { get_fn(self.context, self.adapter_index, 0, &mut value) };
+                let status = unsafe { get_fn(self.context, self.adapter_index, 0, &mut value) };
                 if status == 0 && value >= 0.0 {
                     Some(value.round() as i32)
                 } else {
@@ -348,15 +354,36 @@ mod imp {
             let power_path = existing(hwmon_dir.join("power1_average"))
                 .or_else(|| existing(hwmon_dir.join("power1_input")));
             let fan_path = existing(hwmon_dir.join("fan1_input"));
-            Some(Self { edge_path, hotspot_path, power_path, fan_path })
+            Some(Self {
+                edge_path,
+                hotspot_path,
+                power_path,
+                fan_path,
+            })
         }
 
         pub(super) fn sample(&self) -> super::GpuAmdData {
             super::GpuAmdData {
-                temp_edge_c: self.edge_path.as_deref().and_then(read_i64).map(|m| (m / 1000) as i32),
-                temp_hotspot_c: self.hotspot_path.as_deref().and_then(read_i64).map(|m| (m / 1000) as i32),
-                power_w: self.power_path.as_deref().and_then(read_i64).map(|u| (u / 1_000_000) as i32),
-                fan_rpm: self.fan_path.as_deref().and_then(read_i64).map(|v| v as i32),
+                temp_edge_c: self
+                    .edge_path
+                    .as_deref()
+                    .and_then(read_i64)
+                    .map(|m| (m / 1000) as i32),
+                temp_hotspot_c: self
+                    .hotspot_path
+                    .as_deref()
+                    .and_then(read_i64)
+                    .map(|m| (m / 1000) as i32),
+                power_w: self
+                    .power_path
+                    .as_deref()
+                    .and_then(read_i64)
+                    .map(|u| (u / 1_000_000) as i32),
+                fan_rpm: self
+                    .fan_path
+                    .as_deref()
+                    .and_then(read_i64)
+                    .map(|v| v as i32),
                 fps: None,
             }
         }
@@ -370,34 +397,12 @@ mod imp {
         fs::read_to_string(path).ok()?.trim().parse().ok()
     }
 
-    /// Cari folder hwmon (`/sys/class/drm/cardN/device/hwmon/hwmonM`) untuk
-    /// card dengan PCI vendor ID `0x1002` (AMD/ATI). Biasanya cuma ada 1
-    /// subfolder hwmonM di dalam `device/hwmon/`.
     fn find_amd_gpu_hwmon() -> Option<PathBuf> {
-        let entries = fs::read_dir("/sys/class/drm").ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Some(suffix) = name.strip_prefix("card") else { continue };
-            if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-
-            let device_dir = entry.path().join("device");
-            let is_amd = fs::read_to_string(device_dir.join("vendor"))
-                .map(|v| v.trim().eq_ignore_ascii_case("0x1002"))
-                .unwrap_or(false);
-            if !is_amd {
-                continue;
-            }
-
-            if let Ok(hwmon_entries) = fs::read_dir(device_dir.join("hwmon")) {
-                if let Some(hw) = hwmon_entries.flatten().next() {
-                    return Some(hw.path());
-                }
-            }
-        }
-        None
+        fs::read_dir(crate::gpu::selected_device()?.join("hwmon"))
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .min()
     }
 
     /// Cari `tempN_input` yang label-nya (`tempN_label`) mengandung
@@ -409,7 +414,10 @@ mod imp {
             for entry in entries.flatten() {
                 let file_name = entry.file_name();
                 let file_name = file_name.to_string_lossy();
-                if let Some(idx) = file_name.strip_prefix("temp").and_then(|s| s.strip_suffix("_label")) {
+                if let Some(idx) = file_name
+                    .strip_prefix("temp")
+                    .and_then(|s| s.strip_suffix("_label"))
+                {
                     if let Ok(label) = fs::read_to_string(entry.path()) {
                         if label.to_lowercase().contains(label_substr) {
                             return existing(hwmon_dir.join(format!("temp{idx}_input")));
@@ -482,6 +490,11 @@ pub struct GpuAmdData {
     /// atau ADL tidak tersedia sama sekali.
     pub fps: Option<i32>,
 }
+impl GpuAmdData {
+    pub fn temperature(&self) -> Option<i32> {
+        self.temp_edge_c.or(self.temp_hotspot_c)
+    }
+}
 
 #[cfg(windows)]
 type GpuAmdInnerAlias = imp::GpuAmdInner;
@@ -512,7 +525,7 @@ impl GpuAmdSensor {
                      terpasang dan GPU-nya AMD. Suhu/power/fan GPU akan N/A."
                 );
             }
-            return GpuAmdSensor { inner };
+            GpuAmdSensor { inner }
         }
 
         #[cfg(target_os = "linux")]
@@ -526,7 +539,7 @@ impl GpuAmdSensor {
                      di Linux (tidak ada API generiknya)."
                 );
             }
-            return GpuAmdSensor { inner };
+            GpuAmdSensor { inner }
         }
 
         #[cfg(target_os = "macos")]
@@ -539,7 +552,7 @@ impl GpuAmdSensor {
                      (cek: ioreg -c IOAccelerator). Suhu/power/fan GPU akan N/A."
                 );
             }
-            return GpuAmdSensor { inner };
+            GpuAmdSensor { inner }
         }
 
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

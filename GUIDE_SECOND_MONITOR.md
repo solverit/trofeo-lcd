@@ -66,7 +66,11 @@ INDEX  ADAPTER                  DEVICE           RESOLUTION  STATUS
 ---------------------------------------------------------------------------
 ```
 
-*The program automatically detects the display at 1280×480!*
+Automatic capture requires exactly one active display matching the LCD size.
+For 90° or 270°, swap the width and height. If there is no unique match, check
+`--list-displays` and select an active output with `--display N`. Verify its index
+after changing the monitor setup. If capture loses the original output, the
+program stops instead of switching to another desktop.
 
 ### Start streaming to the Trofeo screen
 
@@ -96,10 +100,10 @@ The program will automatically:
 | `-d`, `--display <N>` | Pick a monitor index manually when there are several | Auto (LCD resolution) |
 | `--fps <N>` | Maximum target frame rate while the screen moves | `30` |
 | `--idle-fps <N>` | Polling speed while the screen is static (saves CPU) | `10` |
-| `-q`, `--quality <1-100>` | JPEG image compression quality | `75` |
-| `-r`, `--rotate` | Rotate the image 180° if the screen is installed upside down | `false` |
-| `--hide-console` | Hide the black terminal window (nice for startup) | `false` |
-| `-k`, `--screenshot-key <KEY>` | Global hotkey to save a screenshot of the current LCD frame (f1-f12, `printscreen`). Lossless PNG files (deflate-compressed — pixel-perfect but small) are saved to your **Desktop** | off |
+| `-q`, `--quality <1-100>` | Target JPEG quality, reduced when necessary to fit the firmware limit | `75` |
+| `-r`, `--rotate [DEG]` | Rotate 0°, 90°, 180° or 270°. The flag alone selects 180° | `0` |
+| `--hide-console` | Hide the console window (nice for startup) | `false` |
+| `-k`, `--screenshot-key <KEY>` | Global hotkey to save a screenshot of the logical canvas before panel rotation (f1-f12, `printscreen`). Lossless PNG files (deflate-compressed — pixel-perfect but small) are saved to your **Desktop** | off |
 
 ### Example use cases
 

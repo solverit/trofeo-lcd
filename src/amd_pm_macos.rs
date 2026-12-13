@@ -82,8 +82,6 @@ pub struct Metrics {
     pub power_w: Option<f32>,
     /// Suhu paket, °C.
     pub temp_c: Option<f32>,
-    /// P-state aktif saat ini.
-    pub pstate: Option<u32>,
     /// Frekuensi efektif per core, **MHz** (bukan KHz).
     ///
     /// Kext menghitungnya sebagai `CurCpuFid / CurCpuDfsId * 200`, yang
@@ -113,8 +111,6 @@ impl Metrics {
 pub enum PmError {
     /// Proses tidak punya hak akses (butuh root).
     NotPrivileged,
-    /// Kext tidak ada.
-    NotAvailable,
     /// Kegagalan lain dari IOKit.
     IoError(i32),
 }
@@ -189,7 +185,6 @@ impl AmdPmClient {
 
         let power = out_floats[0];
         let temp = out_floats[1];
-        let pstate = out_floats[2];
 
         let mut freq_mhz_per_core = Vec::with_capacity(n_cores);
         for i in 0..n_cores {
@@ -205,7 +200,7 @@ impl AmdPmClient {
             // jelas data basura, dan 0 berarti kext belum siap.
             power_w: (power > 0.0 && power < 1000.0).then_some(power),
             temp_c: (temp > -50.0 && temp < 150.0).then_some(temp),
-            pstate: (pstate >= 0.0).then_some(pstate as u32),
+
             freq_mhz_per_core,
         })
     }
@@ -273,9 +268,10 @@ mod tests {
     /// saat memanggil selector, bukan saat membuka koneksi. Kalau ini gagal,
     /// diagnosis "kext tidak terpasang" akan menyesatkan.
     #[test]
+    #[ignore = "requires AMD kext"]
     fn user_client_opens_without_root() {
         match AmdPmClient::open() {
-            Some(c) => println!("user client terbuka"),
+            Some(_) => println!("user client terbuka"),
             None => println!("AMDRyzenCPUPowerManagement tidak terpasang (lewati)"),
         }
     }
@@ -284,6 +280,7 @@ mod tests {
     /// itu hasil yang diharapkan, bukan bug. Kalau kext tidak ada, `open()`
     /// sudah mengembalikan `None` di test sebelumnya.
     #[test]
+    #[ignore = "requires AMD kext"]
     fn metrics_requires_privileges() {
         let Some(client) = AmdPmClient::open() else {
             return;
@@ -323,4 +320,3 @@ mod tests {
         assert_eq!(ngawur.avg_freq_mhz(), None);
     }
 }
-

@@ -34,8 +34,10 @@ shows the now-playing track (title/artist/album from the media controls).
 
 ![Media — now playing](img/media.png)
 
-**Gaming** — a game is in the foreground: game info is detected and the
-system status (CPU/GPU/RAM/temp) stays readable while playing.
+**High GPU load** opens the performance view above 50% utilization and closes it
+at 45% or below. Compute workloads can trigger it too. Windows reports 3D load
+across adapters separately from the AMD hardware readings. A dash means FPS
+is unavailable.
 
 ![Gaming — foreground game info](img/gaming.png)
 
@@ -51,8 +53,7 @@ system status (CPU/GPU/RAM/temp) stays readable while playing.
   per line to stay readable on light photos.
 - System info: CPU %, real-time CPU frequency, RAM, uptime, clock & date.
 - Can also drive a **DeepCool** display (sends CPU data over HID).
-- **Second monitor mode** (`trofeo_screen`): the LCD becomes a real second
-  monitor.
+- **Second monitor mode** (`trofeo_screen`, Windows only) streams a selected DXGI display to the LCD.
 - Sync EQ bar color with an **OpenRGB** device.
 - Adaptive FPS: drops to idle when silent → saves CPU.
 
@@ -67,14 +68,13 @@ cargo build --release
 [PawnIO](https://github.com/namazso/PawnIO) and run as Administrator.
 
 **Linux** — run `sudo bash scripts/root-setup.sh` for USB permissions and
-Debian/Ubuntu build dependencies. Install `playerctl` for song titles. Add
+Debian/Ubuntu build dependencies. Volume uses `pactl` from `pulseaudio-utils`. Install `playerctl` for song titles. Add
 `--rapl` to grant the invoking user CPU package energy access through the
 `trofeo-rapl` group, then log out and back in. Unavailable power readings show `N/A`.
 
-**macOS** — no extra install needed: system audio comes from a Core Audio
-process tap (native since 14.2, no virtual driver and no permission prompt).
-Run as `root` only if you want CPU power + real-time frequency; without it
-those two fields show `N/A` and everything else works.
+**macOS** — Audio capture uses Core Audio process taps on macOS 14.2 or later.
+Track polling is disabled. CPU power and frequency depend on supported hardware,
+the AMD power management extension and permissions. Missing readings show `N/A`.
 
 ## Profiles and configuration
 
@@ -86,24 +86,45 @@ CLI flags override the file. Unspecified values come from the selected profile.
 | Profile | Theme | Audio | Idle / active FPS |
 |---|---|---|---|
 | `grid` (default) | `standard` | on | 2 / 15 |
-| `inference` | `terminal` | off | 3 / 15 |
+| `inference` | `monitor` | off | 3 / 15 |
 | `classic` | `standard` | on | 2 / 15 |
 
-[Rendered inference dashboard in landscape](img/inference_landscape.png) · [Portrait](img/inference_portrait.png)
+Run `trofeo_lcd --profile inference` for Monitor. Add `--theme standard` to combine local system panels with InferRig.
+
+[Standard inference dashboard in landscape](img/inference_landscape.png) · [Portrait](img/inference_portrait.png)
 
 The `monitor` theme shows the active InferRig profile, its run uptime and context
-occupancy above eight one-minute charts. GPU metrics occupy the first row.
+occupancy above eight charts. GPU metrics occupy the first row.
 APU power, CPU load, system RAM and combined network RX + TX occupy the second.
-The values and history come from `/api/status-board` on the configured InferRig
-host. A dash indicates a missing reading. Run
-`trofeo_lcd --config examples/monitor.json` to select this layout.
+Run `trofeo_lcd --config examples/monitor.json` to select this layout.
+
+Choose **Settings → Telemetry history** in InferRig. The options are **1, 3,
+5, 10, 15, 20 and 25 minutes**, with 5 minutes as the server default. The LCD
+shows the period next to uptime and reads `telemetry.history_minutes` and
+`telemetry.history` together from `GET /api/status-board` on each refresh.
+Older responses without the field use one minute. No LCD restart or local
+history storage is required.
+
+The full horizontal axis ends at the newest history point and includes both
+ends of the selected window. Each of the 24 slots uses the latest valid reading
+for its metric. Bars have a two-pixel gap. Missing intervals stay blank, even
+at startup. With five-second sampling a one-minute window has up to 13 points.
+Current values above the charts are independent of the history.
+
+Both layouts accept numeric and legacy string IDs. `CONNECTING` indicates the
+first request, `INVALID DATA` a malformed response and `INFERRIG OFFLINE` a
+failed request. Stalled sources are marked separately after three sampling
+intervals (at least ten seconds). Fresh host values remain available during an
+inference outage. Older servers returning HTTP 404 or 405 for the board use
+`/api/state` and `/api/telemetry` with a `LEGACY` warning. These calls are
+independent. `--no-inferrig` selects local panels without AI.
 
 [Monitor theme preview (1280 × 480)](img/monitor_landscape.png)
 
 | JSON key | Accepted values | Effect |
 |---|---|---|
 | `profile` | `"grid"`, `"inference"`, `"classic"` | Select the system grid, the InferRig dashboard, or the adaptive EQ, clock and game views. |
-| `theme` | `"standard"`, `"terminal"`, `"monitor"` | Use neutral or green accents, or select the eight-chart monitor layout with the inference profile. |
+| `theme` | `"standard"`, `"monitor"` | Use neutral accents or the monitor palette. Inference defaults to the eight-chart monitor layout. |
 | `idle_fps` | Number greater than 0 | Target frame rate during silence or whenever audio capture is off. |
 | `active_fps` | Number greater than 0 | Target frame rate when audio capture detects sound. |
 | `audio` | `true`, `false` | Enable or disable system audio capture. |
@@ -117,12 +138,10 @@ Example configuration for the InferRig display:
 ```json
 {
   "profile": "inference",
-  "theme": "terminal",
   "idle_fps": 3,
   "active_fps": 15,
   "audio": false,
-  "inferrig_url": "http://127.0.0.1:5577",
-  "net_peak_half_life_secs": 2
+  "inferrig_url": "http://127.0.0.1:5577"
 }
 ```
 
@@ -136,7 +155,7 @@ this same configuration and the executable installed by `cargo install --locked 
 |---|---|---|
 | `--config <PATH>` | Read dashboard settings from this JSON file | user configuration path above |
 | `--profile <NAME>` | Select `grid`, `inference` or `classic` | `grid` |
-| `--theme <NAME>` | Select `standard`, `terminal` or `monitor` | profile default |
+| `--theme <NAME>` | Select `standard` or `monitor` | profile default |
 | `--idle-fps <N>` / `--active-fps <N>` | Target FPS during silence / sound | profile default |
 | `--silence-threshold <N>` | Peak audio amplitude below which the input counts as silent | `0.005` |
 | `--silence-timeout-ms <N>` | Continuous silence before switching to idle FPS, in milliseconds | `800` |
@@ -146,7 +165,7 @@ this same configuration and the executable installed by `cargo install --locked 
 | `--background-dim <0-100>` | Darken that image once at load so the text stays readable — free, no per-frame cost | `15` |
 | `--rotate <DEG>` | Rotate the screen: 0, 90, 180 or 270 | `0` |
 | `--classic` | Use the classic adaptive views (EQ bars / idle clock / game dashboard) instead of the grid dashboard | grid dashboard |
-| `--audio` / `--no-audio` | Enable / disable audio capture | profile default |
+| `--audio` / `--no-audio` | Enable or disable capture, volume and track polling. Inference uses audio only for FPS | profile default |
 | `--inferrig-url <URL>` | Base URL of the InferRig API for the AI INFERENCE panel | `http://127.0.0.1:5577` |
 | `--no-inferrig` | Hide the AI panel and give its space to the system panels | panel enabled in `inference` |
 | `--hid-rotate <DEG>` | Override the HID panel's wire rotation (0/90/180/270) if the picture ever comes out rotated | from handshake |
@@ -155,9 +174,9 @@ this same configuration and the executable installed by `cargo install --locked 
 | `--openrgb-device <NAME>` | Sync color with an OpenRGB device | disabled |
 | `--hide-console` | Hide the console window (Windows) | disabled |
 | `-h, --help` | Show command-line help | — |
-| `-k, --screenshot-key` | Global hotkey to save the current LCD frame as a screenshot — **lossless PNG** (deflate-compressed, so still pixel-perfect; a flat screen ~10 KB instead of 2.6 MB raw) (f1-f12, printscreen) | off |
+| `-k, --screenshot-key` | Windows global hotkey to save the current LCD frame as a screenshot — **lossless PNG** (deflate-compressed, so still pixel-perfect; a flat screen ~10 KB instead of 2.6 MB raw) (f1-f12, printscreen) | off |
 
-## Second monitor mode
+## Second monitor mode on Windows
 
 Run **`trofeo_screen`** (instead of `trofeo_lcd` — they share the LCD, so
 don't run them together):
@@ -177,7 +196,11 @@ Requires a *Virtual Display Driver* (VDD) at the LCD resolution (1280×480 for t
 - `src/cpu_sensor.rs`, `src/cpu_freq.rs` — CPU temp/power & frequency.
 - `src/deepcool/` — DeepCool display drivers (HID).
 - `src/dxgi_capture.rs` + `src/bin/screen.rs` — second monitor mode.
-- `src/main.rs` — main loop: audio → FFT → EQ bars → send to screen.
+- `src/main.rs`, `src/cli.rs`, `src/settings.rs` — launch settings and frame loop.
+- `src/sensors.rs` — local sensor snapshots.
+- `src/inferrig.rs`, `src/telemetry.rs`, `src/charts.rs` — server data, freshness and time windows.
+- `src/classic.rs`, `src/grid.rs`, `src/dashboard.rs`, `src/monitor.rs` — screen layouts.
+- `src/screen.rs` — display delivery and reconnection.
 - `src/background.rs` — background image decode, dimming & text contrast.
 - `src/jpeg_decode.rs` — JPEG decoder (baseline + progressive), written from
   scratch to avoid pulling in the `image` crate.
@@ -194,9 +217,12 @@ default settings (idle FPS 2 / active 15, DeepCool enabled):
 |---|---|
 | RAM | ~13 MB working set (stable, no growth) |
 
-It stays this light thanks to adaptive FPS (JPEG encode + USB transfer only
-happen while there is audio) and the CPU optimizations in `src/main.rs` /
-`src/lib.rs`.
+The dashboard keeps encoding JPEG frames and sending them over USB at idle FPS
+during silence and with `--no-audio`. If a frame exceeds the firmware size limit,
+the encoder retries at lower quality. USB transfer failures trigger background reconnection to the same device
+and resolution. Keep the panel on its original USB port. If the device path
+changes, restart the application. Screenshots save the logical canvas before
+the panel-specific rotation and JPEG encoding.
 
 ## License
 

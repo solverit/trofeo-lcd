@@ -1,10 +1,8 @@
 //! Driver display untuk AK400 DIGITAL PRO.
 
-use super::{DeepCpu, Mode};
-use hidapi::HidApi;
+use super::DeepCpu;
+use hidapi::HidDevice;
 use std::{thread::sleep, time::Duration};
-
-pub const DEFAULT_MODE: Mode = Mode::Auto;
 
 pub struct Display {
     cpu: DeepCpu,
@@ -21,13 +19,7 @@ impl Display {
         }
     }
 
-    pub fn run(&self, api: &HidApi, vid: u16, pid: u16) {
-        // Connect to device
-        let device = match api.open(vid, pid) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-
+    pub fn run(&self, device: &HidDevice) -> anyhow::Result<()> {
         // Display warning if a required module is missing
         self.cpu.warn_temp();
         self.cpu.warn_rapl();
@@ -46,7 +38,7 @@ impl Display {
         // Display loop
         loop {
             // Initialize the packet
-            let mut status_data = data.clone();
+            let mut status_data = data;
 
             // Read CPU utilization & energy consumption
             let cpu_instant = self.cpu.read_instant();
@@ -57,7 +49,7 @@ impl Display {
 
             // ----- Write data to the package -----
             // Power consumption
-            let power = (self.cpu.get_power(cpu_energy, self.update.as_millis() as u64)).to_be_bytes();
+            let power = (self.cpu.get_power(cpu_energy)).to_be_bytes();
             status_data[8] = power[0];
             status_data[9] = power[1];
 
@@ -77,7 +69,7 @@ impl Display {
             status_data[16] = (checksum % 256) as u8;
             status_data[17] = 22;
 
-            device.write(&status_data).unwrap();
+            super::write_report(device, &status_data)?;
         }
     }
 }

@@ -25,8 +25,8 @@
 //! polos, dst). Mengasumsikan `sp78` untuk semua key akan menghasilkan angka
 //! yang terlihat masuk akal tapi salah untuk key bertipe lain.
 
-use std::sync::OnceLock;
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // IOKit FFI
@@ -40,7 +40,6 @@ extern "C" {
     fn IOServiceMatching(name: *const c_char) -> *mut c_void;
     fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> u32;
     fn IOServiceOpen(service: u32, owning_task: u32, options: u32, connect: *mut u32) -> i32;
-    fn IOServiceClose(connect: u32) -> i32;
     fn IOObjectRelease(object: u32) -> i32;
     fn IOConnectCallStructMethod(
         connect: u32,
@@ -375,7 +374,10 @@ mod tests {
             Some(t) => {
                 println!("suhu CPU dari SMC = {t:.2} C");
                 let (lo, hi) = TEMP_PLAUSIBLE_RANGE;
-                assert!((lo..=hi).contains(&(t as f64)), "di luar rentang wajar: {t}");
+                assert!(
+                    (lo..=hi).contains(&(t as f64)),
+                    "di luar rentang wajar: {t}"
+                );
             }
             None => panic!("tidak ada key suhu CPU yang terbaca"),
         }
@@ -398,4 +400,3 @@ fn f64_to_f16(v: f64) -> u16 {
         sign | ((e as u16) << 10) | ((frac >> 42) as u16)
     }
 }
-

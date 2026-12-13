@@ -58,6 +58,7 @@ pub struct HidHandshake {
 
 /// Perangkat LCD HID Type 2 yang sudah terbuka + handshake sukses.
 pub struct HidLcd {
+    pub(crate) identity: String,
     device: HidDevice,
     handshake: HidHandshake,
     /// Override manual rotasi wire (`--hid-rotate`), kalau diberikan.
@@ -71,19 +72,50 @@ impl HidLcd {
     /// `rotation_override` (derajat 0/90/180/270) menggantikan rotasi wire
     /// hasil tabel — dipakai kalau ternyata orientasi di glass Anda berbeda.
     pub fn open(rotation_override: Option<u32>) -> Result<Self> {
+        Self::open_matching(rotation_override, None)
+    }
+    pub(crate) fn open_matching(
+        rotation_override: Option<u32>,
+        expected: Option<&str>,
+    ) -> Result<Self> {
         let api = HidApi::new().map_err(|e| {
             eprintln!("hidapi: gagal init ({e})");
             LcdError::NotFound
         })?;
-        let info = api
+        let mut matching = api
             .device_list()
-            .find(|d| d.vendor_id() == VENDOR_ID && d.product_id() == HID_PID)
-            .ok_or(LcdError::NotFound)?;
+            .filter(|d| d.vendor_id() == VENDOR_ID && d.product_id() == HID_PID)
+            .filter_map(|info| {
+                let path = info.path().to_string_lossy();
+                #[cfg(target_os = "linux")]
+                let path = std::fs::canonicalize(format!(
+                    "/sys/class/hidraw/{}/device",
+                    path.rsplit('/').next()?
+                ))
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.display().to_string()))
+                .unwrap_or_default();
+                let serial = info.serial_number().unwrap_or_default();
+                let identity = if serial.is_empty() && path.is_empty() {
+                    String::new()
+                } else {
+                    format!("{serial}:{path}")
+                };
+                if expected.is_some_and(|id| id != identity) {
+                    return None;
+                }
+                Some((info, identity))
+            });
+        let (info, identity) = matching.next().ok_or(LcdError::NotFound)?;
+        if expected.is_some() && matching.next().is_some() {
+            return Err(LcdError::Hid("ambiguous device identity".into()));
+        }
         let device = info
             .open_device(&api)
             .map_err(|e| LcdError::Hid(format!("gagal buka 0416:5302: {e}")))?;
 
         let mut lcd = Self {
+            identity,
             device,
             handshake: HidHandshake {
                 pm: 0,
@@ -175,7 +207,7 @@ impl HidLcd {
     /// padding ke kelipatan 512, lalu menulis per-report 512-byte.
     pub fn send_jpeg(&self, jpeg: &[u8]) -> Result<()> {
         let frame = build_frame(&self.handshake, jpeg)?;
-        for chunk in frame.chunks_exact(REPORT_SIZE) {
+        for chunk in frame.as_chunks::<REPORT_SIZE>().0 {
             self.hid_write(chunk)?;
         }
         std::thread::sleep(FRAME_DELAY);
@@ -191,19 +223,7 @@ impl HidLcd {
         quality: u8,
         rotation: Rotation,
     ) -> Result<()> {
-        let owned180 = if rotation == Rotation::Deg180 {
-            Some(fb.rotated_180())
-        } else {
-            None
-        };
-        let stage1 = owned180.as_ref().unwrap_or(fb);
-
-        let jpeg = match self.wire_rotation() % 360 {
-            90 => stage1.rotated_90().to_jpeg(quality)?,
-            180 => stage1.rotated_180().to_jpeg(quality)?,
-            270 => stage1.rotated_270().to_jpeg(quality)?,
-            _ => stage1.to_jpeg(quality)?,
-        };
+        let jpeg = fb.panel_jpeg(self.resolution(), rotation, self.wire_rotation(), quality)?;
         self.send_jpeg(&jpeg)
     }
 }

@@ -11,7 +11,7 @@
 //! modul ini hanya "bicara" dengan driver yang sudah ada, dan mundur gracefully
 //! (return `None`) kalau driver tidak ditemukan.
 //!
-//! Kita load `PawnIOLib.dll` secara dynamic (`LoadLibraryW`/`GetProcAddress`)
+//! Kita load `PawnIOLib.dll` secara dynamic (`LoadLibraryExW`/`GetProcAddress`)
 //! — bukan link statis — supaya build tidak memerlukan PawnIO di mesin build,
 //! dan program tetap bisa jalan (dengan sensor tidak tersedia) di mesin yang
 //! tidak punya driver-nya.
@@ -21,9 +21,11 @@
 
 use std::ffi::CString;
 
-use windows::Win32::Foundation::{HANDLE, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 type HResult = i32;
 
@@ -55,26 +57,24 @@ struct Api {
     close: PawnioCloseFn,
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// Load PawnIOLib.dll dan resolve 4 fungsi yang dibutuhkan. Coba nama DLL
-/// biasa dulu (berhasil kalau sudah ada di PATH — yang ditambah installer
-/// resmi), lalu fallback ke lokasi default install di `%ProgramFiles%\PawnIO`.
+/// Only use the administrator-installed library and trusted dependencies.
 fn load_api() -> Option<Api> {
-    let program_files =
-        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-    let candidates = [
-        "PawnIOLib.dll".to_string(),
-        format!(r"{program_files}\PawnIO\PawnIOLib.dll"),
-    ];
-
-    let module: HMODULE = candidates.iter().find_map(|path| {
-        let wide = to_wide(path);
-        // SAFETY: wide adalah null-terminated UTF-16 yang valid.
-        unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.ok()
-    })?;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramFiles, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG,
+    };
+    let module = unsafe {
+        let dir = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let mut path = dir.as_wide().to_vec();
+        CoTaskMemFree(Some(dir.as_ptr().cast()));
+        path.extend(r"\PawnIO\PawnIOLib.dll".encode_utf16().chain([0]));
+        LoadLibraryExW(
+            PCWSTR(path.as_ptr()),
+            None,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?
+    };
 
     // Resolve satu fungsi dari DLL yang sudah di-load.
     // SAFETY: T selalu salah satu dari tipe Pawnio*Fn di atas — semuanya

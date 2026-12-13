@@ -36,11 +36,9 @@
 #[cfg(windows)]
 mod imp {
     use crate::pawnio::PawnIo;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Threading::{
-        CreateMutexW, ReleaseMutex, WaitForSingleObject, INFINITE,
-    };
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
     /// Modul PawnIO resmi untuk AMD Family 17h–1Ah, di-embed saat compile.
     /// Diunduh dari release `AMDFamily17.bin` di repo PawnIO.Modules.
@@ -53,7 +51,7 @@ mod imp {
     /// MSR AMD: counter energi paket CPU kumulatif (32-bit efektif, wrap-around).
     pub(super) const MSR_PKG_ENERGY_STAT: u64 = 0xC001_029B;
     /// Offset register SMN `THM_TCON_CUR_TMP` — suhu paket CPU.
-    pub(super) const SMN_THM_TCON_CUR_TMP: u64 = 0x5980_0;
+    pub(super) const SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
 
     /// Named mutex yang harus dipegang sebelum akses SMN (indirect PCI config
     /// space), sesuai dokumentasi modul AMD PawnIO — mencegah race dengan tool
@@ -79,9 +77,11 @@ mod imp {
 
             // WAIT_FAILED = 0xFFFF_FFFF — semua nilai lain (termasuk
             // WAIT_ABANDONED = 0x80) berarti kita sekarang memegang mutex.
-            let wait_result = unsafe { WaitForSingleObject(handle, INFINITE) };
-            if wait_result.0 == 0xFFFF_FFFF {
-                unsafe { let _ = CloseHandle(handle); }
+            let wait_result = unsafe { WaitForSingleObject(handle, 40) };
+            if !matches!(wait_result.0, 0 | 0x80) {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
                 return None;
             }
             Some(MutexGuard(handle))
@@ -241,7 +241,7 @@ mod imp {
             // yang punya adalah zona (mis. "intel-rapl:0"). Cek-before-skor
             // supaya control-type ikut ter-skip otomatis.
             let energy = path.join("energy_uj");
-            if !energy.exists() {
+            if read_u64(&energy).is_none() {
                 continue;
             }
             let name = fs::read_to_string(path.join("name")).unwrap_or_default();
@@ -291,22 +291,14 @@ struct Inner {
     power_source: Option<imp::PowerSource>,
 }
 
-#[cfg(windows)]
-type PlatformInner = Inner;
-#[cfg(target_os = "linux")]
-type PlatformInner = Inner;
-// macOS membaca lewat SMC (crate::smc_macos) yang statusnya global, jadi
-// tidak ada state per-instance dan `()` sudah cukup.
-#[cfg(not(any(windows, target_os = "linux")))]
-type PlatformInner = ();
-
 /// Monitor suhu + power draw CPU (AMD Ryzen).
 ///
 /// Di platform/CPU yang tidak didukung, semua method gracefully return
 /// `None`/`0` — program tetap jalan normal dengan data itu ditampilkan
 /// sebagai "N/A".
 pub struct CpuSensor {
-    inner: Option<PlatformInner>,
+    #[cfg(any(windows, target_os = "linux"))]
+    inner: Option<Inner>,
 }
 
 impl CpuSensor {
@@ -316,7 +308,7 @@ impl CpuSensor {
         #[cfg(windows)]
         {
             use crate::pawnio::PawnIo;
-            use imp::{AMD_MODULE, read_energy_unit};
+            use imp::{read_energy_unit, AMD_MODULE};
 
             let pawnio = PawnIo::open_with_module(AMD_MODULE);
             if pawnio.is_none() {
@@ -328,9 +320,12 @@ impl CpuSensor {
                 );
             }
             let energy_unit_joules = pawnio.as_ref().and_then(read_energy_unit);
-            return CpuSensor {
-                inner: pawnio.map(|pw| Inner { pawnio: pw, energy_unit_joules }),
-            };
+            CpuSensor {
+                inner: pawnio.map(|pw| Inner {
+                    pawnio: pw,
+                    energy_unit_joules,
+                }),
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -354,6 +349,7 @@ impl CpuSensor {
                 .or_else(|| {
                     imp::find_hwmon_dir("amd_energy")
                         .and_then(|d| imp::find_socket_energy_input(&d))
+                        .filter(|path| imp::read_u64(path).is_some())
                         .map(imp::PowerSource::Energy)
                 })
                 .or_else(|| {
@@ -382,15 +378,19 @@ impl CpuSensor {
                      otomatis), lalu cek energi kebaca: \
                      'ls /sys/class/powercap/*/energy_uj'\n  \
                      2. file-nya bisa dibaca user biasa (default hanya root; kalau \'cat ...\' \
-                     bilang Permission denied, pasang udev rule chmod 0444 di \
-                     /etc/udev/rules.d/, lihat README).\n  \
+                     bilang Permission denied, gunakan scripts/root-setup.sh --rapl, lihat README).\n  \
                      Catatan: 'zenpower3' (SVI2) cuma jalan untuk Zen 1-3, TIDAK \
                      mendukung Zen 4+ yang pakai SVI3; 'amd_energy' sudah dihapus dari \
                      kernel mainline sejak 5.13. Power CPU akan N/A sampai ada sumber yang \
                      terbaca."
                 );
             }
-            return CpuSensor { inner: Some(Inner { temp_path, power_source }) };
+            CpuSensor {
+                inner: Some(Inner {
+                    temp_path,
+                    power_source,
+                }),
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -407,11 +407,11 @@ impl CpuSensor {
             }
             // SMC dibaca lewat fungsi global, jadi tidak ada state yang perlu
             // disimpan di `inner`.
-            return CpuSensor { inner: None };
+            CpuSensor {}
         }
 
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        CpuSensor { inner: None }
+        CpuSensor {}
     }
 
     /// Suhu paket CPU dalam °C. `None` kalau sensor tidak tersedia.
@@ -420,7 +420,7 @@ impl CpuSensor {
         {
             use imp::{MutexGuard, SMN_THM_TCON_CUR_TMP};
             let inner = self.inner.as_ref()?;
-            let _guard = MutexGuard::acquire_pci();
+            let _guard = MutexGuard::acquire_pci()?;
             let raw = inner
                 .pawnio
                 .execute("ioctl_read_smn", &[SMN_THM_TCON_CUR_TMP], 1)?
@@ -453,136 +453,148 @@ impl CpuSensor {
             // Suhu CPU lewat key SMC (TC0P dan sejenisnya), yang diisi oleh
             // VirtualSMC + SMCAMDProcessor di Hackintosh, atau firmware Apple
             // di Mac Intel asli. Lihat src/smc_macos.rs.
-            return crate::smc_macos::cpu_temp_c();
+            return crate::smc_macos::cpu_temp_c()
+                .or_else(|| crate::amd_pm_macos::shared_client()?.metrics().ok()?.temp_c);
         }
 
         #[allow(unreachable_code)]
         None
     }
 
-    /// Ambil snapshot counter energi kumulatif — HANYA relevan untuk
-    /// `PowerSource::Energy` (amd_energy/RAPL) dan `PowerSource::Rapl`
-    /// (RAPL powercap). Untuk `PowerSource::Instant`
-    /// (zenpower) nilai ini tidak dipakai sama sekali (`calc_power_watts`
-    /// baca langsung tanpa butuh selisih waktu), jadi `0` di sana aman.
-    ///
-    /// - Windows: raw LSB MSR (32-bit efektif, wrap-around ~tiap 40 detik).
-    /// - Linux (`Energy`): microjoule (µJ) kumulatif dari hwmon (64-bit,
-    ///   praktis tidak pernah wrap dalam durasi realistis).
-    /// - Linux (`Rapl`): microjoule (µJ) kumulatif dari powercap — counter
-    ///   zona paket bisa wrap di `max_energy_range_uj` (di mesin dev ~65 kJ,
-    ///   artinya wrap tiap beberapa menit tergantung beban); aman karena
-    ///   interval sample di sini cuma ~500 ms, jauh di bawah periode wrap,
-    ///   dan `wrapping_sub` di `calc_power_watts` menanganinya dengan benar.
-    ///
-    /// Simpan nilainya, lalu berikan ke `calc_power_watts()` bersama selisih
-    /// waktu untuk mendapat rata-rata Watt selama interval tersebut.
-    pub fn sample_energy(&self) -> u64 {
+    /// An unreadable counter must never be treated as a measured zero.
+    pub fn sample_energy(&self) -> Option<u64> {
         #[cfg(windows)]
         {
-            use imp::MSR_PKG_ENERGY_STAT;
-            if let Some(inner) = &self.inner {
-                return inner
-                    .pawnio
-                    .execute("ioctl_read_msr", &[MSR_PKG_ENERGY_STAT], 1)
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(0)
-                    & 0xFFFF_FFFF;
-            }
+            let raw = self.inner.as_ref()?.pawnio.execute(
+                "ioctl_read_msr",
+                &[imp::MSR_PKG_ENERGY_STAT],
+                1,
+            )?;
+            Some(*raw.first()? & 0xFFFF_FFFF)
         }
         #[cfg(target_os = "linux")]
-        {
-            if let Some(inner) = &self.inner {
-                if let Some(p) = &inner.power_source {
-                    if let imp::PowerSource::Energy(path) | imp::PowerSource::Rapl(path) = p {
-                        return imp::read_u64(path).unwrap_or(0);
-                    }
-                }
-            }
+        match self.inner.as_ref()?.power_source.as_ref()? {
+            imp::PowerSource::Energy(path) | imp::PowerSource::Rapl(path) => imp::read_u64(path),
+            imp::PowerSource::Instant(_) => None,
         }
-        // macOS: VirtualSMC mengekspos key suhu, tapi counter energi kumulatif
-        // untuk CPU tidak ada padanannya (firmware Apple hanya mengisinya di
-        // Intel Mac lewat MSR, dan Hackintosh tidak punya akses itu). Jadi
-        // power CPU dihitung N/A di platform ini — lihat `calc_power_watts`.
-        0
+        #[cfg(not(any(windows, target_os = "linux")))]
+        None
     }
 
-    /// Hitung rata-rata power draw paket CPU (Watt) sejak `prev_energy`
-    /// diambil, `delta_ms` milidetik yang lalu. `None` kalau sensor tidak
-    /// tersedia atau `delta_ms` = 0.
-    ///
-    /// Di Linux, tiap sumber punya cara hitung yang berbeda-beda (lihat
-    /// `imp::PowerSource`):
-    /// - `Rapl` (powercap) & `Energy` (amd_energy/RAPL): counter kumulatif,
-    ///   HARUS dihitung selisih dari `prev_energy`/`delta_ms` — persis
-    ///   seperti jalur MSR Windows di atas.
-    /// - `Instant` (zenpower): SUDAH watt sesaat, tinggal dijumlah semua
-    ///   rail & dikonversi satuan — `prev_energy`/`delta_ms` TIDAK dipakai
-    ///   sama sekali di cabang ini (parameter tetap ada demi signature yang
-    ///   sama, cuma diabaikan).
-    pub fn calc_power_watts(&self, prev_energy: u64, delta_ms: u64) -> Option<f32> {
+    pub fn calc_power_watts(
+        &self,
+        prev: Option<u64>,
+        current: Option<u64>,
+        delta_ms: u64,
+    ) -> Option<f32> {
         #[cfg(windows)]
-        {
-            let inner = self.inner.as_ref()?;
-            let unit = inner.energy_unit_joules?;
-            if delta_ms == 0 {
+        let joules = {
+            let unit = self.inner.as_ref()?.energy_unit_joules?;
+            (current? as u32).wrapping_sub(prev? as u32) as f64 * unit
+        };
+        #[cfg(target_os = "linux")]
+        let joules = {
+            let source = self.inner.as_ref()?.power_source.as_ref()?;
+            if let imp::PowerSource::Instant(paths) = source {
+                let total = paths
+                    .iter()
+                    .try_fold(0u64, |sum, p| sum.checked_add(imp::read_u64(p)?))?;
+                return Some(total as f32 / 1_000_000.);
+            }
+            let (prev, current) = (prev?, current?);
+            let delta = if let Some(value) = current.checked_sub(prev) {
+                value
+            } else if let imp::PowerSource::Rapl(path) = source {
+                let range = imp::read_u64(&path.with_file_name("max_energy_range_uj"))?;
+                // Only accept a single wrap close to the hardware boundary.
+                if prev < range - range / 4 || current > range / 4 {
+                    return None;
+                }
+                range.checked_sub(prev)?.checked_add(current)?
+            } else {
                 return None;
-            }
-            // Pakai wrapping_sub karena counter MSR 32-bit bisa wrap-around —
-            // aman selama interval tidak sampai lebih dari sekali wrap.
-            let current = self.sample_energy();
-            let delta_lsb = (current as u32).wrapping_sub(prev_energy as u32);
-            let joules = delta_lsb as f64 * unit;
-            let watts = joules / (delta_ms as f64 / 1000.0);
-            return Some(watts.clamp(0.0, 9999.0) as f32);
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            let inner = self.inner.as_ref()?;
-            return match inner.power_source.as_ref()? {
-                imp::PowerSource::Energy(_) | imp::PowerSource::Rapl(_) => {
-                    if delta_ms == 0 {
-                        return None;
-                    }
-                    let current = self.sample_energy();
-                    let delta_uj = current.wrapping_sub(prev_energy);
-                    if delta_uj == 0 {
-                        // Counter RAPL tidak bergerak: driver tidak aktif, atau
-                        // zona paket tidak didukung CPU ini. Menghasilkan
-                        // 0,00 W akan menampilkan "0 W" yang menyesatkan —
-                        // lebih baik N/A.
-                        return None;
-                    }
-                    let joules = delta_uj as f64 / 1_000_000.0;
-                    let watts = joules / (delta_ms as f64 / 1000.0);
-                    Some(watts.clamp(0.0, 9999.0) as f32)
-                }
-                imp::PowerSource::Instant(paths) => {
-                    let total_microwatts: u64 =
-                        paths.iter().filter_map(|p| imp::read_u64(p)).sum();
-                    Some((total_microwatts as f64 / 1_000_000.0).clamp(0.0, 9999.0) as f32)
-                }
             };
-        }
-
-        #[cfg(target_os = "macos")]
+            delta as f64 / 1_000_000.
+        };
+        #[cfg(any(windows, target_os = "linux"))]
         {
-            // Daya CPU datang dari kext AMDRyzenCPUPowerManagement, yang sudah
-            // menghitung Watt dari MSR RAPL (0xC001029B) — bukan dari selisih
-            // counter energi, jadi `prev_energy`/`delta_ms` tidak dipakai.
-            let _ = (prev_energy, delta_ms);
-            return crate::amd_pm_macos::shared_client()
-                .and_then(|c| c.metrics().ok())
-                .and_then(|m| m.power_w);
+            let watts = joules * 1000. / delta_ms as f64;
+            (watts > 0. && watts <= 9999.).then_some(watts as f32)
         }
-
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = (prev_energy, delta_ms);
+            let _ = (prev, current, delta_ms);
+            #[cfg(target_os = "macos")]
+            return crate::amd_pm_macos::shared_client()?
+                .metrics()
+                .ok()?
+                .power_w;
+            #[cfg(not(target_os = "macos"))]
+            None
         }
+    }
+}
 
-        #[allow(unreachable_code)]
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rapl_wrap_and_missing_read() {
+    let dir = std::env::temp_dir().join(format!("trofeo-rapl-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let p = dir.join("energy_uj");
+    std::fs::write(&p, "10000000").unwrap();
+    std::fs::write(dir.join("max_energy_range_uj"), "65000000000").unwrap();
+    let s = CpuSensor {
+        inner: Some(Inner {
+            temp_path: None,
+            power_source: Some(imp::PowerSource::Rapl(p.clone())),
+        }),
+    };
+    let wrapped = s.calc_power_watts(Some(64990000000), s.sample_energy(), 500);
+    assert_eq!(
+        s.calc_power_watts(Some(50000000), s.sample_energy(), 500),
         None
+    );
+    assert_eq!(s.calc_power_watts(None, s.sample_energy(), 500), None);
+    assert_eq!(
+        s.calc_power_watts(Some(5000000), s.sample_energy(), 500),
+        Some(10.)
+    );
+    std::fs::remove_file(p).unwrap();
+    let missing = s.calc_power_watts(Some(10000000), s.sample_energy(), 500);
+    std::fs::remove_file(dir.join("max_energy_range_uj")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert!(
+        wrapped.is_some_and(|x| (x - 40.).abs() < 0.01) && missing.is_none(),
+        "wrapped={wrapped:?}, missing={missing:?}"
+    );
+}
+
+#[derive(Clone, Copy)]
+pub struct EnergySample {
+    value: u64,
+    at: std::time::Instant,
+}
+
+impl CpuSensor {
+    pub fn energy_reading(&self) -> Option<EnergySample> {
+        Some(EnergySample {
+            value: self.sample_energy()?,
+            at: std::time::Instant::now(),
+        })
+    }
+
+    pub fn watts_between(
+        &self,
+        start: Option<EnergySample>,
+        end: Option<EnergySample>,
+    ) -> Option<f32> {
+        let (Some(start), Some(end)) = (start, end) else {
+            return self.calc_power_watts(None, None, 0);
+        };
+        self.calc_power_watts(
+            Some(start.value),
+            Some(end.value),
+            end.at.checked_duration_since(start.at)?.as_millis() as u64,
+        )
     }
 }

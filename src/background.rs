@@ -28,8 +28,8 @@
 //! crate `jpeg-encoder` yang memang sudah ada — tapi itu hanya bisa
 //! *encode*, jadi decoder JPEG-nya ditulis sendiri.
 
-use trofeo_lcd::{Framebuffer, Resolution, MAX_FRAME_BYTES};
 use std::path::Path;
+use trofeo_lcd::{Framebuffer, Resolution, MAX_FRAME_BYTES};
 
 /// Margin aman: Quality: ada teks EQ bar & status yang menambah sedikit
 /// byte di atas background polos. Pakai 92% dari batas supaya frame terburuk
@@ -51,8 +51,9 @@ pub struct Decoded {
 
 /// Background siap pakai untuk kedua orientasi.
 pub struct Background {
-    landscape: Vec<u8>, // 1920 x 462
-    portrait: Vec<u8>,  // 462 x 1920
+    landscape: Vec<u8>,
+    portrait: Vec<u8>,
+    sizes: [Resolution; 2],
     quality: u8,
     source: String,
     /// Seberapa besar background diredupkan, 0..=100 (`0` = tidak diubah).
@@ -85,6 +86,7 @@ const MIN_CONTRAST: f64 = 4.5;
 /// tersedia". Justru inilah alasan opsi "redupkan background" penting: ia
 /// mendorong background keluar dari abu-abu sedang ke arah gelap, tempat
 /// kontrasnya jauh lebih lega.
+#[cfg(test)]
 fn worst_case_contrast() -> f64 {
     let w = relative_luminance(
         TEXT_ON_DARK.0 as f64,
@@ -132,12 +134,19 @@ impl Background {
     /// teks yang sudah digambar sebelumnya tidak ikut terambil dan
     /// warnanya tidak menjadi bergantung pada dirinya sendiri.
     pub fn avg_luminance(&self, x: u32, y: u32, w: u32, h: u32, portrait: bool) -> f64 {
-        let px = if portrait { &self.portrait } else { &self.landscape };
-        let (bw, bh) = if portrait { (462u32, 1920u32) } else { (1920u32, 462u32) };
+        let px = if portrait {
+            &self.portrait
+        } else {
+            &self.landscape
+        };
+        let Resolution {
+            width: bw,
+            height: bh,
+        } = self.sizes[portrait as usize];
         let x0 = x.min(bw);
         let y0 = y.min(bh);
-        let x1 = (x + w).min(bw);
-        let y1 = (y + h).min(bh);
+        let x1 = x.saturating_add(w).min(bw);
+        let y1 = y.saturating_add(h).min(bh);
         if x1 <= x0 || y1 <= y0 {
             return 0.0;
         }
@@ -160,7 +169,8 @@ impl Background {
             while xx < x1 {
                 let i = ((yy * bw + xx) * 3) as usize;
                 // Luminance perseptual (Rec. 709).
-                sum += 0.2126 * px[i] as f64 + 0.7152 * px[i + 1] as f64 + 0.0722 * px[i + 2] as f64;
+                sum +=
+                    0.2126 * px[i] as f64 + 0.7152 * px[i + 1] as f64 + 0.0722 * px[i + 2] as f64;
                 n += 1.0;
                 xx += step;
             }
@@ -215,10 +225,16 @@ pub fn load(
     portrait: Resolution,
     dim_percent: u8,
 ) -> Result<Background, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("gagal baca {}: {e}", path.display()))?;
-    let img = decode(&bytes)
-        .map_err(|e| format!("gagal decode {}: {e}", path.display()))?;
+    use std::io::Read;
+    const MAX_FILE: u64 = 256 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_FILE + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err("background exceeds 256 MiB".into());
+    }
+    let img = decode(&bytes).map_err(|e| format!("gagal decode {}: {e}", path.display()))?;
 
     let mut land = cover_crop(&img, landscape.width, landscape.height);
     let mut port = cover_crop(&img, portrait.width, portrait.height);
@@ -233,13 +249,17 @@ pub fn load(
         dim_in_place(&mut port, dim_percent);
     }
 
-    // Quality ditentukan dari frame TANPA teks dan SETELAH diredupkan — ini
-    // yang benar-benar dikirim ke LCD.
-    let quality = pick_quality(landscape.width, landscape.height, &land)?;
+    // A centre crop can hide detail in just one orientation.
+    let quality = pick_quality(landscape.width, landscape.height, &land)?.min(pick_quality(
+        portrait.width,
+        portrait.height,
+        &port,
+    )?);
 
     Ok(Background {
         landscape: land,
         portrait: port,
+        sizes: [landscape, portrait],
         quality,
         source: path.display().to_string(),
         dim_percent,
@@ -248,37 +268,27 @@ pub fn load(
 
 /// Cari quality JPEG tertinggi yang frame-nya masih muat dalam batas firmware.
 ///
-/// Frame diuji tanpa teks karena itu kasus terburuk — menambah teks hanya
-/// menaikkan ukuran, tidak pernah menurunkannya.
 fn pick_quality(width: u32, height: u32, pixels: &[u8]) -> Result<u8, String> {
     let limit = MAX_FRAME_BYTES * SIZE_SAFETY / 100;
-    let mut smallest_seen = 0usize;
-
-    // `Framebuffer.pixels` privat, jadi isi lewat `as_bytes_mut()` yang publik.
     let mut fb = Framebuffer::new(Resolution::new(width, height));
     fb.as_bytes_mut().copy_from_slice(pixels);
-
-    for q in (MIN_QUALITY..=MAX_QUALITY).rev() {
-        match fb.to_jpeg(q) {
-            Ok(jpeg) => {
-                smallest_seen = smallest_seen.max(jpeg.len());
-                if jpeg.len() <= limit {
-                    return Ok(q);
-                }
-            }
-            Err(_) => continue,
+    let fits = |quality| fb.to_jpeg(quality).is_ok_and(|bytes| bytes.len() <= limit);
+    if fits(MAX_QUALITY) {
+        return Ok(MAX_QUALITY);
+    }
+    if !fits(MIN_QUALITY) {
+        return Err("background exceeds the LCD frame limit".into());
+    }
+    let (mut low, mut high) = (MIN_QUALITY, MAX_QUALITY);
+    while low + 1 < high {
+        let q = (low + high) / 2;
+        if fits(q) {
+            low = q;
+        } else {
+            high = q;
         }
     }
-
-    Err(format!(
-        "gambar background terlalu detail untuk dikirim ke LCD ini: bahkan quality {} \
-         menghasilkan {} KB, sedangkan batasnya {} KB.\n\
-         Coba perkecil dimensinya, kompres dengan kualitas lebih rendah, atau \
-         haluskan (blur) — detail tinggi tidak bisa dikompres JPEG dalam batas firmware.",
-        MIN_QUALITY,
-        smallest_seen / 1024,
-        limit / 1024,
-    ))
+    Ok(low)
 }
 
 /// Turunkan kecerahan semua piksel sebesar `percent` persen (0..=100).
@@ -291,7 +301,7 @@ fn pick_quality(width: u32, height: u32, pixels: &[u8]) -> Result<u8, String> {
 /// Dipanggil SEKALI saat load, jadi nol biaya per frame.
 fn dim_in_place(px: &mut [u8], percent: u8) {
     let keep = 1.0 - (percent.min(100) as f64 / 100.0);
-    for c in px.chunks_exact_mut(3) {
+    for c in px.as_chunks_mut::<3>().0 {
         c[0] = (c[0] as f64 * keep) as u8;
         c[1] = (c[1] as f64 * keep) as u8;
         c[2] = (c[2] as f64 * keep) as u8;
@@ -314,7 +324,8 @@ fn contrast_ratio(fg: (u8, u8, u8), bg_l: f64) -> f64 {
 }
 
 fn relative_luminance(r: f64, g: f64, b: f64) -> f64 {
-    0.2126 * srgb_to_linear(r / 255.0) + 0.7152 * srgb_to_linear(g / 255.0)
+    0.2126 * srgb_to_linear(r / 255.0)
+        + 0.7152 * srgb_to_linear(g / 255.0)
         + 0.0722 * srgb_to_linear(b / 255.0)
 }
 
@@ -412,7 +423,11 @@ fn decode(bytes: &[u8]) -> Result<Decoded, String> {
         // JPEG di-decode lewat modul sendiri supaya tidak perlu crate `image`
         // (lihat `src/jpeg_decode.rs`).
         let d = trofeo_lcd::jpeg_decode::decode(bytes)?;
-        Ok(Decoded { width: d.width, height: d.height, pixels: d.pixels })
+        Ok(Decoded {
+            width: d.width,
+            height: d.height,
+            pixels: d.pixels,
+        })
     } else {
         Err("format tidak dikenal (harus PNG, BMP, atau JPEG)".to_string())
     }
@@ -468,7 +483,7 @@ fn decode_png(bytes: &[u8]) -> Result<Decoded, String> {
                 ihdr = Some((w, h, depth, color));
             }
             b"PLTE" => {
-                palette = data.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+                palette = data.as_chunks::<3>().0.to_vec();
             }
             b"tRNS" => trns = data.to_vec(),
             b"IDAT" => idat.extend_from_slice(data),
@@ -516,11 +531,7 @@ fn decode_png(bytes: &[u8]) -> Result<Decoded, String> {
                     let p = palette.get(idx).copied().unwrap_or([0, 0, 0]);
                     (p[0], p[1], p[2])
                 }
-                6 => (
-                    unfiltered[si],
-                    unfiltered[si + 1],
-                    unfiltered[si + 2],
-                ),
+                6 => (unfiltered[si], unfiltered[si + 1], unfiltered[si + 2]),
                 _ => unreachable!(),
             };
             let di = (y * w as usize + x) * 3;
@@ -532,16 +543,24 @@ fn decode_png(bytes: &[u8]) -> Result<Decoded, String> {
     // tRNS hanya relevan untuk palette; alpha diabaikan (LCD tidak ada komposit), jadi file semi-transparan akan tampil dengan warna aslinya.
     let _ = trns;
 
-    Ok(Decoded { width: w, height: h, pixels })
+    Ok(Decoded {
+        width: w,
+        height: h,
+        pixels,
+    })
 }
 
-/// Inflate seluruh stream IDAT. `expected` hanya untuk pesan error.
+/// Reject both truncated and oversized scanline streams.
 fn inflate_idat(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut out = Vec::with_capacity(expected);
     flate2::read::ZlibDecoder::new(data)
+        .take(expected as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| format!("inflate PNG gagal: {e}"))?;
+    if out.len() != expected {
+        return Err("invalid PNG scanline length".into());
+    }
     Ok(out)
 }
 
@@ -621,7 +640,9 @@ fn decode_bmp(bytes: &[u8]) -> Result<Decoded, String> {
     let compression = u32::from_le_bytes(bytes[30..34].try_into().unwrap());
 
     if compression != 0 {
-        return Err(format!("BMP terkompresi (tipe {compression}) belum didukung"));
+        return Err(format!(
+            "BMP terkompresi (tipe {compression}) belum didukung"
+        ));
     }
     if bpp != 24 && bpp != 32 {
         return Err(format!("BMP {bpp}-bit belum didukung (24 atau 32)"));
@@ -635,7 +656,7 @@ fn decode_bmp(bytes: &[u8]) -> Result<Decoded, String> {
 
     let bytes_per_px = bpp / 8;
     // Setiap baris dipad ke kelipatan 4 byte.
-    let row_bytes = ((w as usize * bytes_per_px + 3) / 4) * 4;
+    let row_bytes = (w as usize * bytes_per_px).div_ceil(4) * 4;
     let need = data_offset
         .checked_add(row_bytes * h as usize)
         .ok_or_else(|| "BMP overflow".to_string())?;
@@ -657,7 +678,11 @@ fn decode_bmp(bytes: &[u8]) -> Result<Decoded, String> {
         }
     }
 
-    Ok(Decoded { width: w, height: h, pixels })
+    Ok(Decoded {
+        width: w,
+        height: h,
+        pixels,
+    })
 }
 
 #[cfg(test)]
@@ -762,14 +787,22 @@ mod tests {
         let h = 462u32;
         let mut src = vec![0u8; (w * h * 3) as usize];
         let mut s = 12345u32;
-        for px in src.chunks_exact_mut(3) {
+        for px in src.as_chunks_mut::<3>().0 {
             s = s.wrapping_mul(1103515245).wrapping_add(12345);
             px[0] = (s >> 16) as u8;
             px[1] = (s >> 8) as u8;
             px[2] = s as u8;
         }
-        let img = Decoded { width: w, height: h, pixels: src.clone() };
-        assert_eq!(cover_crop(&img, w, h), src, "cover_crop mengubah gambar pada ukuran sama");
+        let img = Decoded {
+            width: w,
+            height: h,
+            pixels: src.clone(),
+        };
+        assert_eq!(
+            cover_crop(&img, w, h),
+            src,
+            "cover_crop mengubah gambar pada ukuran sama"
+        );
     }
 
     /// Noise asli (LCG) memang tidak bisa dikompres serendah itu, jadi
@@ -781,7 +814,7 @@ mod tests {
         let h = 462u32;
         let mut noise = vec![0u8; (w * h * 3) as usize];
         let mut s = 12345u32;
-        for px in noise.chunks_exact_mut(3) {
+        for px in noise.as_chunks_mut::<3>().0 {
             s = s.wrapping_mul(1103515245).wrapping_add(12345);
             px[0] = (s >> 16) as u8;
             px[1] = (s >> 8) as u8;
@@ -808,7 +841,10 @@ mod tests {
             462,
         );
         let q = pick_quality(1920, 462, &flat).expect("gambar polos harus muat");
-        assert_eq!(q, MAX_QUALITY, "gambar polos sebaiknya tetap di quality max");
+        assert_eq!(
+            q, MAX_QUALITY,
+            "gambar polos sebaiknya tetap di quality max"
+        );
     }
 
     // ---- auto-kontras + redupkan (opsi 3 & 4) -----------------------------
@@ -822,6 +858,7 @@ mod tests {
         Background {
             landscape: px,
             portrait: vec![0; 462 * 1920 * 3],
+            sizes: [Resolution::new(1920, 462), Resolution::new(462, 1920)],
             quality: 75,
             source: "test".into(),
             dim_percent: 0,
@@ -867,7 +904,10 @@ mod tests {
         // Area melampaui batas harus dijepit, bukan panic.
         let bg = solid_bg(10, 10, 10);
         let v = bg.avg_luminance(1800, 400, 9999, 9999, false);
-        assert!((v - 10.0).abs() < 1.0, "area meluber harus tetap di-clamp, dapat {v}");
+        assert!(
+            (v - 10.0).abs() < 1.0,
+            "area meluber harus tetap di-clamp, dapat {v}"
+        );
     }
 
     #[test]
@@ -882,7 +922,13 @@ mod tests {
         // Setengah atas gelap, setengah bawah terang. Area yang hanya
         // mencakup bagian atas harus melaporkan nilai gelap.
         let mut bg = solid_bg(0, 0, 0);
-        for c in bg.landscape.chunks_exact_mut(3).skip(1920 * 231) {
+        for c in bg
+            .landscape
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .skip(1920 * 231)
+        {
             c[0] = 255;
             c[1] = 255;
             c[2] = 255;
@@ -940,9 +986,10 @@ mod tests {
         for _ in 0..(1920 * 462) {
             px.extend_from_slice(&[250, 250, 250]);
         }
-        let mut bg = Background {
+        let bg = Background {
             landscape: px,
             portrait: vec![0; 462 * 1920 * 3],
+            sizes: [Resolution::new(1920, 462), Resolution::new(462, 1920)],
             quality: 75,
             source: "test".into(),
             dim_percent: 0,
@@ -973,6 +1020,7 @@ mod tests {
             let mut bg = Background {
                 landscape: px,
                 portrait: vec![0; 462 * 1920 * 3],
+                sizes: [Resolution::new(1920, 462), Resolution::new(462, 1920)],
                 quality: 75,
                 source: "test".into(),
                 dim_percent: dim,
@@ -1033,8 +1081,7 @@ mod tests {
             let bg_l = bg.avg_luminance(0, 0, 100, 20, false);
             let got = bg.text_color_for((0xE0, 0xE0, 0xE0), 0, 0, 100, 20, false);
 
-            let best = contrast_ratio(TEXT_ON_DARK, bg_l)
-                .max(contrast_ratio(TEXT_ON_LIGHT, bg_l));
+            let best = contrast_ratio(TEXT_ON_DARK, bg_l).max(contrast_ratio(TEXT_ON_LIGHT, bg_l));
             let chosen = contrast_ratio(got, bg_l);
             assert!(
                 chosen >= best - 1e-9 || chosen >= MIN_CONTRAST,
@@ -1078,8 +1125,6 @@ mod tests {
     }
 }
 
-
-
 #[cfg(test)]
 mod render_check {
     use super::*;
@@ -1109,6 +1154,7 @@ mod render_check {
         Background {
             landscape: land,
             portrait: vec![0; 462 * 1920 * 3],
+            sizes: [Resolution::new(1920, 462), Resolution::new(462, 1920)],
             quality: 75,
             source: format!("grad-dim{dim}"),
             dim_percent: dim,
@@ -1134,11 +1180,13 @@ mod render_check {
         let mut y = 8u32;
         for l in lines {
             let w = fb.width() - 40;
-            let (r, g, b) = bg.text_color_for(accent, 20, y, w, Framebuffer::text_height(scale), false);
+            let (r, g, b) =
+                bg.text_color_for(accent, 20, y, w, Framebuffer::text_height(scale), false);
             fb.draw_text(20, y, l, r, g, b, scale);
             y += line_height;
         }
-        std::fs::write(out, png_save::encode(&fb)).expect("tulis png gagal");
+        std::fs::write(std::env::temp_dir().join(out), png_save::encode(&fb))
+            .expect("tulis png gagal");
         println!("  ditulis {out} (dim {dim}%)");
     }
 
@@ -1183,12 +1231,21 @@ mod render_check {
                 let lh = Framebuffer::text_height(scale) + 4;
                 for l in &lines {
                     let w = fb.width().saturating_sub(margin * 2);
-                    let (r, g, b) =
-                        bg.text_color_for(accent, margin, y, w, Framebuffer::text_height(scale), portrait);
+                    let (r, g, b) = bg.text_color_for(
+                        accent,
+                        margin,
+                        y,
+                        w,
+                        Framebuffer::text_height(scale),
+                        portrait,
+                    );
                     fb.draw_text(margin, y, l, r, g, b, scale);
                     y += lh;
                 }
-                let p = out_dir.join(format!("preview_{tag}_{}.png", if portrait { "portrait" } else { "landscape" }));
+                let p = out_dir.join(format!(
+                    "preview_{tag}_{}.png",
+                    if portrait { "portrait" } else { "landscape" }
+                ));
                 std::fs::write(&p, crate::png_save::encode(&fb)).unwrap();
                 println!("  ditulis {}", p.display());
             }
@@ -1199,10 +1256,10 @@ mod render_check {
     #[ignore]
     fn render_untuk_dipreview() {
         // Gradien gelap-kiri: teks putih di atas gelap -> tetap putih
-        render(0, false, "/tmp/preview_dark_left.png");
+        render(0, false, "preview_dark_left.png");
         // Gradien TERANG-kiri: memaksa auto-kontras chooses black
-        render(0, true, "/tmp/preview_bright_left.png");
-        render(15, true, "/tmp/preview_bright_dim15.png");
+        render(0, true, "preview_bright_left.png");
+        render(15, true, "preview_bright_dim15.png");
     }
 }
 
@@ -1214,17 +1271,12 @@ mod jpeg_roundtrip {
     #[test]
     fn jpeg_as_background_lolos_lewat_load() {
         // Alur nyata: file JPEG -> background::load() -> RGB 1920x462.
-        let jpg = std::fs::read("tests/fixtures/baseline_420.jpg")
-            .expect("fixture JPEG tidak terbaca");
-        let p = std::env::temp_dir().join("trofeo_jpeg_bg_test.jpg");
-        std::fs::write(&p, &jpg).unwrap();
-
+        let p = Path::new("tests/fixtures/baseline_420.jpg");
         let res = Resolution::new(1920, 462);
-        let bg = load(&p, res, Resolution::new(462, 1920), 15)
+        let bg = load(p, res, Resolution::new(462, 1920), 15)
             .expect("JPEG harus bisa dipakai sebagai background");
         assert_eq!(bg.landscape.len(), 1920 * 462 * 3);
         assert_eq!(bg.portrait.len(), 462 * 1920 * 3);
-        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
@@ -1236,11 +1288,61 @@ mod jpeg_roundtrip {
         let a = jpeg_decode::decode(&jpg).expect("decode gagal");
         let lum = a
             .pixels
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| 0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64)
             .sum::<f64>()
             / (a.pixels.len() / 3) as f64;
         // Fixture flat_420 punya kecerahan rata-rata antara ~90 dan ~200.
-        assert!((70.0..210.0).contains(&lum), "luminance rata-rata {lum} di luarrentang wajar");
+        assert!(
+            (70.0..210.0).contains(&lum),
+            "luminance rata-rata {lum} di luarrentang wajar"
+        );
     }
+}
+
+#[test]
+fn portrait_background_quality_fits() {
+    let mut fb = Framebuffer::new(Resolution::new(462, 1920));
+    let mut v = 12345u32;
+    for (i, p) in fb.as_bytes_mut().iter_mut().enumerate() {
+        if !(900..1020).contains(&(i / 1386)) {
+            v = v.wrapping_mul(1664525).wrapping_add(1013904223);
+            *p = if v > 2147483648 { 255 } else { 0 };
+        }
+    }
+    let path = std::env::temp_dir().join(format!("trofeo-review-{}.png", std::process::id()));
+    let mut f = std::fs::File::create_new(&path).unwrap();
+    std::io::Write::write_all(&mut f, &crate::png_save::encode(&fb)).unwrap();
+    drop(f);
+    let bg = load(
+        &path,
+        Resolution::new(1920, 462),
+        Resolution::new(462, 1920),
+        0,
+    );
+    std::fs::remove_file(path).unwrap();
+    let bg = bg.expect("portrait must fit after reducing quality");
+    fb.as_bytes_mut().copy_from_slice(bg.pixels_for(true));
+    crate::draw_idle_clock(
+        chrono::Local::now(),
+        &mut fb,
+        (255, 255, 255),
+        crate::Rotation::Deg90,
+        &mut crate::Marquee::new(),
+        Some(&bg),
+    );
+    fb.rotated_270().to_jpeg(bg.quality()).unwrap();
+}
+
+#[test]
+fn png_checks_exact_size() {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&[0; 32]).unwrap();
+    let data = encoder.finish().unwrap();
+    assert!(inflate_idat(&data, 31).is_err());
+    assert!(inflate_idat(&data, 33).is_err());
+    assert_eq!(inflate_idat(&data, 32).unwrap(), [0; 32]);
 }

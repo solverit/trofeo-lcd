@@ -37,8 +37,7 @@ mod imp {
                 return None;
             }
 
-            let process =
-                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
 
             let mut buf = [0u16; 1024];
             let mut size = buf.len() as u32;

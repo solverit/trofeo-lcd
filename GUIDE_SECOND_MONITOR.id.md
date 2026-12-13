@@ -66,7 +66,11 @@ INDEX  ADAPTER                  DEVICE           RESOLUSI     STATUS
 ---------------------------------------------------------------------------
 ```
 
-*Program otomatis mendeteksi display yang beresolusi 1280×480!*
+Pemilihan otomatis membutuhkan tepat satu monitor aktif dengan resolusi LCD.
+Untuk 90° atau 270°, tukar lebar dan tinggi. Jika tidak ada kecocokan unik,
+cek `--list-displays` lalu pilih monitor aktif dengan `--display N`. Periksa
+indeks setelah mengubah susunan monitor. Program berhenti jika monitor asal
+hilang agar tampilan tidak berpindah ke desktop lain.
 
 ### Mulai Streaming ke Layar Trofeo
 
@@ -96,10 +100,10 @@ Program akan otomatis:
 | `-d`, `--display <N>` | Tentukan index monitor secara manual jika ada beberapa | Auto (resolusi LCD) |
 | `--fps <N>` | Target frame rate maksimum saat layar bergerak | `30` |
 | `--idle-fps <N>` | Kecepatan polling saat layar diam/statis (menghemat CPU) | `10` |
-| `-q`, `--quality <1-100>` | Kualitas kompresi gambar JPEG | `75` |
-| `-r`, `--rotate` | Putar tampilan 180° jika fisik layar dipasang terbalik | `false` |
-| `--hide-console` | Sembunyikan jendela hitam terminal (bagus untuk startup) | `false` |
-| `-k`, `--screenshot-key <KEY>` | Global hotkey untuk menyimpan tangkapan layar frame LCD (f1-f12, `printscreen`). File PNG lossless (dikompres deflate — tetap identik piksel tapi kecil) disimpan ke **Desktop** | nonaktif |
+| `-q`, `--quality <1-100>` | Target kualitas JPEG, diturunkan bila perlu agar ukuran sesuai batas firmware | `75` |
+| `-r`, `--rotate [DEG]` | Putar 0°, 90°, 180° atau 270°. Tanpa nilai berarti 180° | `0` |
+| `--hide-console` | Sembunyikan jendela konsol (bagus untuk startup) | `false` |
+| `-k`, `--screenshot-key <KEY>` | Global hotkey untuk menyimpan tangkapan layar kanvas sebelum rotasi panel (f1-f12, `printscreen`). File PNG lossless (dikompres deflate — tetap identik piksel tapi kecil) disimpan ke **Desktop** | nonaktif |
 
 ### Contoh Penggunaan Khusus
 

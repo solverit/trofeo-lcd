@@ -14,7 +14,8 @@
 //!   diganti, dan bekerja sama baiknya di sistem PipeWire native (lewat
 //!   layer kompatibilitas `pipewire-pulse` yang sudah standar di distro
 //!   modern) maupun PulseAudio asli.
-//! - Di **OS lain** (macOS/BSD, dipakai supaya kode ini tetap bisa
+//! - Di **macOS**: Core Audio process tap.
+//! - Di **OS lain** (BSD, dipakai supaya kode ini tetap bisa
 //!   di-compile-check): sumber sintetis — bukan audio nyata.
 //!
 //! Ketiga jalur mengisi buffer melingkar mono `SAMPLE_RATE` Hz yang sama,
@@ -30,78 +31,86 @@ pub const SAMPLE_RATE: u32 = 44_100;
 /// Jumlah sample mono maksimum yang disimpan di buffer (kira-kira 0.5 detik).
 const RING_CAPACITY: usize = SAMPLE_RATE as usize / 2;
 
-pub type SharedRing = Arc<Mutex<VecDeque<f32>>>;
+#[derive(Default)]
+pub struct AudioBuffer {
+    samples: VecDeque<f32>,
+    threshold: f32,
+    last_sound: Option<std::time::Instant>,
+}
+pub fn audible(s: f32, threshold: f32) -> bool {
+    s.abs() > 0.0 && s.abs() >= threshold
+}
+
+pub type SharedRing = Arc<Mutex<AudioBuffer>>;
 
 /// Dipakai juga oleh `audio_macos` (loopback Core Audio) — makanya `pub(crate)`.
 pub(crate) fn push_mono_samples(ring: &SharedRing, samples: impl Iterator<Item = f32>) {
     let mut buf = ring.lock().expect("audio ring mutex poisoned");
+    let mut audible = false;
     for s in samples {
-        if buf.len() >= RING_CAPACITY {
-            buf.pop_front();
+        audible |= self::audible(s, buf.threshold);
+        if buf.samples.len() >= RING_CAPACITY {
+            buf.samples.pop_front();
         }
-        buf.push_back(s);
+        buf.samples.push_back(s);
+    }
+    if audible {
+        buf.last_sound = Some(std::time::Instant::now());
     }
 }
 
 /// Ambil `n` sample mono terbaru dari ring buffer, zero-pad di depan kalau
 /// belum cukup (mis. baru mulai).
-pub fn take_latest(ring: &SharedRing, n: usize) -> Vec<f32> {
-    let buf = ring.lock().expect("audio ring mutex poisoned");
-    let have = buf.len();
+pub fn take_latest(ring: &SharedRing, n: usize) -> (Vec<f32>, Option<std::time::Instant>) {
+    let mut buf = ring.lock().expect("audio ring mutex poisoned");
+    let have = buf.samples.len();
     let mut out = vec![0f32; n];
     if have == 0 {
-        return out;
+        return (out, buf.last_sound.take());
     }
     let take = have.min(n);
     // Ambil `take` sample paling baru (dari belakang), taruh di akhir buffer output.
     let skip = have - take;
-    for (i, s) in buf.iter().skip(skip).enumerate() {
+    for (i, s) in buf.samples.iter().skip(skip).enumerate() {
         out[n - take + i] = *s;
     }
-    out
+    // The render loop must never count the same audio twice.
+    buf.samples.clear();
+    (out, buf.last_sound.take())
 }
 
 /// Mulai thread capture audio di background, kembalikan handle ring buffer
 /// yang terus diisi.
-pub fn spawn_capture() -> anyhow::Result<SharedRing> {
-    let ring: SharedRing = Arc::new(Mutex::new(VecDeque::with_capacity(RING_CAPACITY)));
-
-    #[cfg(windows)]
-    {
-        let ring_clone = ring.clone();
-        std::thread::Builder::new()
-            .name("audio-capture-wasapi".into())
-            .spawn(move || {
-                if let Err(e) = windows_loopback::run(ring_clone) {
-                    eprintln!("Capture audio (WASAPI loopback) berhenti: {e:#}");
-                }
-            })?;
-    }
+pub fn spawn_capture(threshold: f32) -> anyhow::Result<SharedRing> {
+    let ring: SharedRing = Arc::new(Mutex::new(AudioBuffer {
+        samples: VecDeque::with_capacity(RING_CAPACITY),
+        threshold,
+        last_sound: None,
+    }));
 
     #[cfg(target_os = "linux")]
-    {
-        let ring_clone = ring.clone();
-        std::thread::Builder::new()
-            .name("audio-capture-pulse".into())
-            .spawn(move || {
-                if let Err(e) = linux_loopback::run(ring_clone) {
-                    eprintln!(
-                        "Capture audio (PulseAudio/PipeWire loopback) gagal: {e:#}\n\
-                         Pastikan PulseAudio atau PipeWire (dengan paket pipewire-pulse) \
-                         sedang jalan. Bar EQ akan diam total (tidak fallback ke data palsu)."
-                    );
-                }
-            })?;
-    }
-
+    use linux_loopback as backend;
     #[cfg(target_os = "macos")]
+    use macos_loopback as backend;
+    #[cfg(windows)]
+    use windows_loopback as backend;
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
-        let ring_clone = ring.clone();
+        let handle = ring.clone();
         std::thread::Builder::new()
-            .name("audio-capture-tap".into())
+            .name("audio-capture".into())
             .spawn(move || {
-                if let Err(e) = macos_loopback::run(ring_clone) {
-                    eprintln!("Capture audio (Core Audio process tap) gagal: {e:#}");
+                while Arc::strong_count(&handle) > 1 {
+                    if let Err(error) = backend::run(&handle) {
+                        eprintln!("Audio capture stopped: {error:#}. Retrying in 5s.");
+                    }
+                    {
+                        let mut buf = handle.lock().unwrap();
+                        buf.samples.clear();
+                        buf.last_sound = None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(5));
                 }
             })?;
     }
@@ -123,8 +132,15 @@ mod windows_loopback {
     use std::time::Duration;
     use wasapi::*;
 
-    pub fn run(ring: SharedRing) -> anyhow::Result<()> {
+    pub fn run(ring: &SharedRing) -> anyhow::Result<()> {
         initialize_mta().ok()?;
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                deinitialize();
+            }
+        }
+        let _apartment = Apartment;
 
         let enumerator = DeviceEnumerator::new()?;
         // PENTING: ambil device Render (output/speaker) di sini, BUKAN Capture —
@@ -132,7 +148,8 @@ mod windows_loopback {
         let device = enumerator.get_default_device(&Direction::Render)?;
         let mut audio_client = device.get_iaudioclient()?;
 
-        let desired_format = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE as usize, 2, None);
+        let desired_format =
+            WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE as usize, 2, None);
         let (_def_time, min_time) = audio_client.get_device_period()?;
 
         // Sengaja PAKAI POLLING, bukan event (EventsShared): pada banyak driver,
@@ -173,16 +190,12 @@ mod windows_loopback {
         let mut mono_batch: Vec<f32> = Vec::with_capacity(256);
 
         loop {
+            if std::sync::Arc::strong_count(ring) == 1 {
+                return Ok(());
+            }
             // Error transient (mis. device berganti sesaat) tidak langsung
             // mematikan thread capture — dicatat lalu dicoba lagi.
-            if let Err(e) = capture_client.read_from_device_to_deque(&mut byte_queue) {
-                eprintln!("Baca audio WASAPI gagal sementara: {e}");
-                std::thread::sleep(poll_interval);
-                continue;
-            }
-
-            // Ubah byte float32 interleaved stereo -> sample mono f32,
-            // kumpulkan dulu di buffer lokal (belum kunci mutex sama sekali).
+            capture_client.read_from_device_to_deque(&mut byte_queue)?;
             mono_batch.clear();
             while byte_queue.len() >= blockalign {
                 let mut frame_bytes = [0u8; 32]; // cukup untuk beberapa channel float32
@@ -209,7 +222,7 @@ mod windows_loopback {
 
             // Kunci mutex SEKALI untuk seluruh batch hasil polling ini.
             if !mono_batch.is_empty() {
-                push_mono_samples(&ring, mono_batch.iter().copied());
+                push_mono_samples(ring, mono_batch.iter().copied());
             }
 
             std::thread::sleep(poll_interval);
@@ -230,7 +243,7 @@ mod linux_loopback {
     use libpulse_binding::stream::Direction;
     use libpulse_simple_binding::Simple;
 
-    pub fn run(ring: SharedRing) -> anyhow::Result<()> {
+    pub fn run(ring: &SharedRing) -> anyhow::Result<()> {
         let spec = Spec {
             format: Format::FLOAT32NE,
             channels: 2,
@@ -268,29 +281,28 @@ mod linux_loopback {
         let mut mono_batch: Vec<f32> = Vec::with_capacity(512);
 
         loop {
+            if std::sync::Arc::strong_count(ring) == 1 {
+                return Ok(());
+            }
             // `read()` blocking — server yang mengatur pacing (sama seperti
             // `parec`), jadi TIDAK perlu sleep manual tiap iterasi di sini.
-            if let Err(e) = simple.read(&mut byte_buf) {
-                eprintln!("Baca audio PulseAudio/PipeWire gagal sementara: {e}");
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                continue;
-            }
-
+            simple
+                .read(&mut byte_buf)
+                .map_err(|e| anyhow::anyhow!("PulseAudio read failed: {e}"))?;
             mono_batch.clear();
-            for frame in byte_buf.chunks_exact(FRAME_BYTES) {
+            for frame in byte_buf.as_chunks::<FRAME_BYTES>().0 {
                 let l = f32::from_ne_bytes([frame[0], frame[1], frame[2], frame[3]]);
                 let r = f32::from_ne_bytes([frame[4], frame[5], frame[6], frame[7]]);
                 mono_batch.push((l + r) * 0.5);
             }
             if !mono_batch.is_empty() {
-                push_mono_samples(&ring, mono_batch.iter().copied());
+                push_mono_samples(ring, mono_batch.iter().copied());
             }
         }
     }
 }
 
 /// Sumber sintetis untuk OS selain Windows & Linux, supaya kode ini tetap
-#[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 use crate::audio_macos as macos_loopback;
 
@@ -308,7 +320,7 @@ mod fallback {
         let mut phase = 0f32;
         let chunk = 512usize;
         let dt = chunk as f32 / SAMPLE_RATE as f32;
-        loop {
+        while std::sync::Arc::strong_count(&ring) > 1 {
             let samples = (0..chunk).map(|i| {
                 let t = phase + i as f32 / SAMPLE_RATE as f32;
                 // campuran beberapa nada supaya bar EQ tidak flat saat testing.

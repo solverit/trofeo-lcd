@@ -1,19 +1,8 @@
 use super::{
-    fit_text_scale, gpu_amd, inferrig, is_portrait, ColorMode, Framebuffer, Marquee, Rotation,
-    System, Theme, MARQUEE_GAP,
+    fit_text_scale, inferrig, is_portrait, settings::Theme, ColorMode, Framebuffer, Marquee,
+    Rotation, MARQUEE_GAP,
 };
-
-pub(super) struct Readings<'a> {
-    pub(super) sys: &'a System,
-    pub(super) gpu: &'a gpu_amd::GpuAmdData,
-    pub(super) gpu_percent: Option<f32>,
-    pub(super) cpu_temp: Option<f32>,
-    pub(super) cpu_power: Option<f32>,
-    pub(super) cpu_mhz: Option<u32>,
-    pub(super) net: (f64, f64),
-    pub(super) disk: (f64, f64),
-    pub(super) volume: Option<(f32, bool)>,
-}
+pub(super) use crate::sensors::Readings;
 
 /// Palet warna bersama semua panel dashboard (border, latar, label, nilai,
 /// ketebalan bingkai).
@@ -31,7 +20,6 @@ impl Palette {
         let (border, value_color) = match theme {
             Theme::Standard => ((0xE0, 0xE0, 0xE0), (0xF0, 0xF0, 0xF0)),
             Theme::Monitor => ((0x61, 0x71, 0x70), (0x46, 0xDB, 0xA6)),
-            Theme::Terminal => ((0x06, 0x3C, 0x1C), (0x00, 0xE0, 0x64)),
         };
         Self {
             border: match color {
@@ -147,7 +135,8 @@ pub(super) fn draw_big_value(
 }
 
 /// Sel metrik berbingkai: label kecil di tengah atas, nilai besar di tengah
-/// (auto-fit), dan unit opsional di bawah nilai (mis. "T/S", "KB/S").
+/// (auto-fit), dan unit opsional di bawah nilai (mis. "T/S", "KIB/S").
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_metric_cell(
     fb: &mut Framebuffer,
     rect: Rect,
@@ -224,14 +213,15 @@ pub(super) fn draw_metric_cell(
 /// MB/S dengan satu desimal.
 fn fmt_net_speed(kb_s: f64) -> (String, &'static str) {
     if kb_s >= 1024.0 {
-        (format!("{:.1}", kb_s / 1024.0), "MB/S")
+        (format!("{:.1}", kb_s / 1024.0), "MIB/S")
     } else {
-        (format!("{:.0}", kb_s), "KB/S")
+        (format!("{:.0}", kb_s), "KIB/S")
     }
 }
 
 /// Panel metrik (CPU / GPU / MEM): label + nilai besar (mis. persentase) +
 /// dua sel kecil di bawahnya (mis. TEMP | WATT).
+#[allow(clippy::too_many_arguments)]
 fn draw_metric_panel(
     fb: &mut Framebuffer,
     rect: Rect,
@@ -296,6 +286,7 @@ fn draw_metric_panel(
 }
 
 /// Panel NET: dua sel selebar area dalam (DL | UP), masing-masing dengan unit.
+#[allow(clippy::too_many_arguments)]
 fn draw_net_panel(
     fb: &mut Framebuffer,
     rect: Rect,
@@ -389,14 +380,15 @@ fn draw_ai_panel(
     let (model_text, m_color) = if let Some(state) = &ai.lifecycle {
         (
             format!(
-                "{} ({})",
+                "{} ({}{})",
                 state.active_model.as_deref().unwrap_or("-"),
-                state.state
+                state.state,
+                ai.warning().map(|w| format!(" / {w}")).unwrap_or_default()
             ),
             p.value_color,
         )
     } else {
-        ("INFERRIG OFFLINE".to_string(), p.label_color)
+        (ai.warning().unwrap_or("NO MODEL").into(), p.label_color)
     };
     let clip_x0 = ix + bt + 4;
     let clip_x1 = (ix + iw).saturating_sub(bt + 4);
@@ -438,7 +430,7 @@ fn draw_ai_panel(
 
     // ── Sel metrik ──
     let telemetry = &ai.telemetry;
-    let available = telemetry.error.is_empty();
+    let available = telemetry.valid_inference();
     let rate = |v: Option<f64>| {
         v.filter(|_| available)
             .map_or_else(|| "N/A".into(), |v| format!("{v:.1}"))
@@ -448,17 +440,19 @@ fn draw_ai_panel(
             .map_or_else(|| "N/A".into(), |v| v.to_string())
     };
     let gpu = telemetry
-        .host
-        .as_ref()
-        .filter(|h| h.error.is_empty())
-        .and_then(|h| h.gpu_memory.as_ref());
+        .valid_host()
+        .then_some(&telemetry.current.host.gpu_memory);
     let memory_label = match gpu.and_then(|g| g.kind.as_deref()) {
         Some("gtt") => "GTT",
         Some("vram") => "VRAM",
         _ => "GPU MEM",
     };
     let cells = [
-        ("GEN", rate(telemetry.generation_tokens_per_second), "T/S"),
+        (
+            "GEN",
+            rate(telemetry.current.generation_tokens_per_second),
+            "T/S",
+        ),
         ("PROMPT", rate(telemetry.prompt_tokens_per_second), "T/S"),
         (
             "REQ",
@@ -605,7 +599,7 @@ pub(super) fn inference_layout(
 
 pub(super) fn draw_inference(
     fb: &mut Framebuffer,
-    data: &Readings<'_>,
+    data: &Readings,
     peak: bool,
     ai: Option<&inferrig::InferrigState>,
     marquee: &mut Marquee,
@@ -613,7 +607,6 @@ pub(super) fn draw_inference(
     rotation: Rotation,
 ) {
     let Readings {
-        sys,
         gpu_percent,
         gpu: gpu_data,
         net: net_kb,
@@ -628,12 +621,12 @@ pub(super) fn draw_inference(
     if compact {
         p.border_thickness = 1;
     }
-    let cpu = sys.global_cpu_info().cpu_usage();
+    let cpu = data.cpu_percent;
     // Memori dalam GiB utuh, dibulatkan ke ATAS (34.1G dan 34.7G -> 35G).
-    let used_gb = (sys.used_memory() as f64 / 1073741824.0).ceil() as u64;
-    let total_gb = (sys.total_memory() as f64 / 1073741824.0).ceil() as u64;
-    let mem_pct = if sys.total_memory() > 0 {
-        (sys.used_memory() as f32 / sys.total_memory() as f32) * 100.0
+    let used_gb = (data.used_bytes as f64 / 1073741824.0).ceil() as u64;
+    let total_gb = (data.total_bytes as f64 / 1073741824.0).ceil() as u64;
+    let mem_pct = if data.total_bytes > 0 {
+        (data.used_bytes as f32 / data.total_bytes as f32) * 100.0
     } else {
         0.0
     };
@@ -645,24 +638,25 @@ pub(super) fn draw_inference(
     let cpu_temp_str = cpu_temp.map_or_else(|| "N/A".to_string(), |t| format!("{t:.0}C"));
     let cpu_watt_str = cpu_power.map_or_else(|| "N/A".to_string(), |w| format!("{w:.0}W"));
     let gpu_temp_str = gpu_data
-        .temp_edge_c
+        .temperature_c
         .map_or_else(|| "N/A".to_string(), |t| format!("{t:.0}C"));
     let gpu_watt_str = gpu_data
         .power_w
         .map_or_else(|| "N/A".to_string(), |w| format!("{w:.0}W"));
 
-    let (net_down, net_up) = net_kb;
+    let (net_down, net_up) = (net_kb.down_kib, net_kb.up_kib);
     let (dl_val, dl_unit) = fmt_net_speed(net_down);
     let (up_val, up_unit) = fmt_net_speed(net_up);
 
-    let metric_panels: [(&str, String, [(&str, String); 2]); 3] = [
+    type MetricPanel = (&'static str, String, [(&'static str, String); 2]);
+    let metric_panels: [MetricPanel; 3] = [
         (
             "CPU",
             format!("{cpu:.0}%"),
             [("TEMP", cpu_temp_str), ("WATT", cpu_watt_str)],
         ),
         (
-            "GPU",
+            if cfg!(windows) { "3D ALL / AMD" } else { "GPU" },
             gpu_str,
             [("TEMP", gpu_temp_str), ("WATT", gpu_watt_str)],
         ),

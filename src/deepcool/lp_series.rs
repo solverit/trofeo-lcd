@@ -1,7 +1,7 @@
 //! Driver display untuk LP Series: LP240 / LP360 (dot-matrix 14x14).
 
-use super::{DeepCpu, Gpu, CpuInstant, Mode};
-use hidapi::HidApi;
+use super::{CpuInstant, DeepCpu, Gpu, Mode};
+use hidapi::HidDevice;
 use std::{thread::sleep, time::Duration};
 
 /// Helper module for the LP Series.
@@ -268,24 +268,23 @@ impl Display {
         }
     }
 
-    pub fn run(&self, api: &HidApi, vid: u16, pid: u16) {
-        // Connect to device
-        let device = match api.open(vid, pid) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-
+    pub fn run(&self, device: &HidDevice) -> anyhow::Result<()> {
         // Display warning if a required module is missing
-        if matches!(self.mode, Mode::CpuTemperature) || matches!(self.secondary, Some(Mode::CpuTemperature)) {
+        if matches!(self.mode, Mode::CpuTemperature)
+            || matches!(self.secondary, Some(Mode::CpuTemperature))
+        {
             self.cpu.warn_temp();
         }
         if matches!(self.mode, Mode::CpuPower) || matches!(self.secondary, Some(Mode::CpuPower)) {
             self.cpu.warn_rapl();
         }
-        if
-            matches!(self.mode, Mode::GpuUsage | Mode::GpuTemperature | Mode::GpuPower) ||
-            matches!(self.secondary, Some(Mode::GpuUsage) | Some(Mode::GpuTemperature) | Some(Mode::GpuPower))
-        {
+        if matches!(
+            self.mode,
+            Mode::GpuUsage | Mode::GpuTemperature | Mode::GpuPower
+        ) || matches!(
+            self.secondary,
+            Some(Mode::GpuUsage) | Some(Mode::GpuTemperature) | Some(Mode::GpuPower)
+        ) {
             self.gpu.warn_missing();
         }
 
@@ -301,7 +300,7 @@ impl Display {
         // Display loop
         loop {
             // Initialize the packet
-            let mut status_data = data.clone();
+            let mut status_data = data;
             let mut matrix = [[false; 14]; 14];
 
             // Get initial CPU readings & wait
@@ -315,19 +314,19 @@ impl Display {
                     self.insert_data_to_matrix(
                         &mut matrix,
                         1,
-                        self.get_system_info(&self.mode, &cpu_instant, cpu_energy)
+                        self.get_system_info(&self.mode, &cpu_instant, cpu_energy),
                     );
                     self.insert_data_to_matrix(
                         &mut matrix,
                         8,
-                        self.get_system_info(secondary, &cpu_instant, cpu_energy)
+                        self.get_system_info(secondary, &cpu_instant, cpu_energy),
                     );
                 }
                 None => {
                     self.insert_data_to_matrix(
                         &mut matrix,
                         5,
-                        self.get_system_info(&self.mode, &cpu_instant, cpu_energy)
+                        self.get_system_info(&self.mode, &cpu_instant, cpu_energy),
                     );
                 }
             }
@@ -341,52 +340,86 @@ impl Display {
             status_data[34] = (checksum % 256) as u8;
             status_data[35] = 22;
 
-            device.write(&status_data).unwrap();
+            super::write_report(device, &status_data)?;
         }
     }
 
-    fn get_system_info(&self, mode: &Mode, cpu_instant: &CpuInstant, cpu_energy: u64) -> (u16, dot_matrix::Unit) {
+    fn get_system_info(
+        &self,
+        mode: &Mode,
+        cpu_instant: &CpuInstant,
+        cpu_energy: Option<crate::cpu_sensor::EnergySample>,
+    ) -> (u16, dot_matrix::Unit) {
         match mode {
             Mode::CpuUsage => (
                 self.cpu.get_usage(cpu_instant) as u16,
-                dot_matrix::Unit::Percent
+                dot_matrix::Unit::Percent,
             ),
             Mode::CpuTemperature => (
                 self.cpu.get_temp(self.fahrenheit) as u16,
-                if self.fahrenheit { dot_matrix::Unit::Fahrenheit } else { dot_matrix::Unit::Celsius }
+                if self.fahrenheit {
+                    dot_matrix::Unit::Fahrenheit
+                } else {
+                    dot_matrix::Unit::Celsius
+                },
             ),
-            Mode::CpuPower => (
-                self.cpu.get_power(cpu_energy, self.update.as_millis() as u64),
-                dot_matrix::Unit::Watt
-            ),
-            Mode::GpuUsage => (
-                self.gpu.get_usage() as u16,
-                dot_matrix::Unit::Percent
-            ),
+            Mode::CpuPower => (self.cpu.get_power(cpu_energy), dot_matrix::Unit::Watt),
+            Mode::GpuUsage => (self.gpu.get_usage() as u16, dot_matrix::Unit::Percent),
             Mode::GpuTemperature => (
                 self.gpu.get_temp(self.fahrenheit) as u16,
-                if self.fahrenheit { dot_matrix::Unit::Fahrenheit } else { dot_matrix::Unit::Celsius }
+                if self.fahrenheit {
+                    dot_matrix::Unit::Fahrenheit
+                } else {
+                    dot_matrix::Unit::Celsius
+                },
             ),
-            Mode::GpuPower => (
-                self.gpu.get_power(),
-                dot_matrix::Unit::Watt
-            ),
+            Mode::GpuPower => (self.gpu.get_power(), dot_matrix::Unit::Watt),
             _ => (0, dot_matrix::Unit::Empty),
         }
     }
 
-    fn insert_data_to_matrix(&self, matrix: &mut [[bool; 14]; 14], row_id: usize, data: (u16, dot_matrix::Unit)) {
+    fn insert_data_to_matrix(
+        &self,
+        matrix: &mut [[bool; 14]; 14],
+        row_id: usize,
+        data: (u16, dot_matrix::Unit),
+    ) {
         let (value, unit) = data;
         if value / 100 < 1 {
             // 2-digit number
-            dot_matrix::insert_pattern(matrix, dot_matrix::get_number_pattern((value / 10) as u8), row_id, 1);
-            dot_matrix::insert_pattern(matrix, dot_matrix::get_number_pattern((value % 10) as u8), row_id, 5);
+            dot_matrix::insert_pattern(
+                matrix,
+                dot_matrix::get_number_pattern((value / 10) as u8),
+                row_id,
+                1,
+            );
+            dot_matrix::insert_pattern(
+                matrix,
+                dot_matrix::get_number_pattern((value % 10) as u8),
+                row_id,
+                5,
+            );
             dot_matrix::insert_pattern(matrix, unit.get_pattern(), 5, 9);
         } else {
             // 3-digit number
-            dot_matrix::insert_pattern(matrix, dot_matrix::get_number_pattern((value / 100) as u8), row_id, 1);
-            dot_matrix::insert_pattern(matrix, dot_matrix::get_number_pattern((value % 100 / 10) as u8), row_id, 5);
-            dot_matrix::insert_pattern(matrix, dot_matrix::get_number_pattern((value % 10) as u8), row_id, 9);
+            dot_matrix::insert_pattern(
+                matrix,
+                dot_matrix::get_number_pattern((value / 100) as u8),
+                row_id,
+                1,
+            );
+            dot_matrix::insert_pattern(
+                matrix,
+                dot_matrix::get_number_pattern((value % 100 / 10) as u8),
+                row_id,
+                5,
+            );
+            dot_matrix::insert_pattern(
+                matrix,
+                dot_matrix::get_number_pattern((value % 10) as u8),
+                row_id,
+                9,
+            );
             dot_matrix::insert_pattern(matrix, unit.get_pattern(), 5, 13);
         }
     }

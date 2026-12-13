@@ -13,9 +13,9 @@ pub struct Hotkey {
 #[cfg(windows)]
 mod imp {
     use super::Hotkey;
-    use windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
     use windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
+    use windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
 
     pub fn register(vk: u32) -> anyhow::Result<Hotkey> {
         const HOTKEY_ID: i32 = 1;

@@ -42,8 +42,7 @@ fn read_fixture(name: &str) -> Vec<u8> {
 fn pillow_decode(name: &str) -> (u32, u32, Vec<u8>) {
     let stem = name.trim_end_matches(".jpg");
     let p = fixtures().join(format!("{stem}.pillow.rgb"));
-    let raw = std::fs::read(&p)
-        .unwrap_or_else(|e| panic!("gagal baca acuan {}: {e}", p.display()));
+    let raw = std::fs::read(&p).unwrap_or_else(|e| panic!("gagal baca acuan {}: {e}", p.display()));
     assert!(raw.len() > 4, "acuan {} terpotong", p.display());
     let w = u16::from_le_bytes([raw[0], raw[1]]) as u32;
     let h = u16::from_le_bytes([raw[2], raw[3]]) as u32;
@@ -157,7 +156,10 @@ fn progressive_444_sama_akuratnya_seperti_baseline() {
     let a = jpeg_decode::decode(&read_fixture("baseline_444.jpg")).unwrap();
     let b = jpeg_decode::decode(&read_fixture("prog_444.jpg")).unwrap();
     let worst = max_diff(&a.pixels, &b.pixels);
-    assert!(worst <= 4, "baseline vs progressive untuk sumber sama: beda {worst}");
+    assert!(
+        worst <= 4,
+        "baseline vs progressive untuk sumber sama: beda {worst}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +177,10 @@ fn subsampled_tetap_valid() {
             .unwrap_or_else(|e| panic!("decode {name} gagal: {e}"));
         let (_, _, expect) = pillow_decode(name);
         let p = psnr(&d.pixels, &expect);
-        assert!(p >= 28.0, "{name}: PSNR cuma {p:.2} dB — terlalu jauh dari acuan");
+        assert!(
+            p >= 28.0,
+            "{name}: PSNR cuma {p:.2} dB — terlalu jauh dari acuan"
+        );
 
         // Histogram harus berisi lebih dari satu nilai — hasil yang salah
         // sering terlihat sebagai gambar yang hanya punya 1-2 level.
@@ -186,7 +191,11 @@ fn subsampled_tetap_valid() {
                 break;
             }
         }
-        assert!(seen.len() > 8, "{name}: hasil hanya punya {} level — rusak", seen.len());
+        assert!(
+            seen.len() > 8,
+            "{name}: hasil hanya punya {} level — rusak",
+            seen.len()
+        );
     }
 }
 
@@ -244,7 +253,16 @@ fn soi_setengah_ditolak_rapi() {
 #[test]
 fn file_terpotong_di_banyak_titik_tidak_panic() {
     let full = read_fixture("baseline_420.jpg");
-    for cut in [10usize, 50, 100, 200, 400, 800, full.len() / 2, full.len() - 20] {
+    for cut in [
+        10usize,
+        50,
+        100,
+        200,
+        400,
+        800,
+        full.len() / 2,
+        full.len() - 20,
+    ] {
         let truncated = &full[..cut.min(full.len())];
         match jpeg_decode::decode(truncated) {
             Ok(d) => assert_eq!(d.pixels.len(), (d.width * d.height * 3) as usize),
@@ -274,10 +292,65 @@ fn bitstream_kacau_tidak_panic() {
     }
 }
 
+fn check_gradient(w: u16, mono: bool, prog: bool, rst: u16) {
+    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    let h = 32u16;
+    let channels = if mono { 1 } else { 3 };
+    let pix: Vec<u8> = (0..w * h)
+        .flat_map(|i| std::iter::repeat_n(((i % w) * 5 + i / w * 2) as u8, channels))
+        .collect();
+    let mut out = Vec::new();
+    let mut enc = Encoder::new(&mut out, 90);
+    enc.set_sampling_factor(if mono {
+        SamplingFactor::F_1_1
+    } else {
+        SamplingFactor::F_2_2
+    });
+    enc.set_progressive(prog);
+    enc.set_restart_interval(rst);
+    enc.encode(
+        &pix,
+        w,
+        h,
+        if mono {
+            ColorType::Luma
+        } else {
+            ColorType::Rgb
+        },
+    )
+    .unwrap();
+    if rst > 0 {
+        assert!(out
+            .windows(2)
+            .any(|p| p[0] == 0xff && (0xd0..=0xd7).contains(&p[1])));
+    }
+    let decoded = trofeo_lcd::jpeg_decode::decode(&out).unwrap();
+    let max_error = decoded
+        .pixels
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p[0].abs_diff(pix[i * channels]))
+        .max()
+        .unwrap();
+    assert!(max_error <= 5, "max error = {max_error}");
+}
 #[test]
-fn restart_marker_ditangani() {
-    let d = jpeg_decode::decode(&read_fixture("baseline_444.jpg")).expect("decode gagal");
-    assert!(d.width > 0 && d.height > 0);
+fn jpeg_control() {
+    check_gradient(32, false, false, 0);
+}
+#[test]
+fn jpeg_partial_mcu() {
+    check_gradient(24, false, false, 0);
+}
+#[test]
+fn jpeg_gray_restart() {
+    check_gradient(32, true, false, 2);
+}
+#[test]
+fn jpeg_progressive_restart() {
+    check_gradient(32, false, true, 2);
 }
 
 // ---------------------------------------------------------------------------

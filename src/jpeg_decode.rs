@@ -126,7 +126,12 @@ impl HuffTable {
             code <<= 1;
         }
 
-        Ok(Self { mincode, maxcode, valptr, values })
+        Ok(Self {
+            mincode,
+            maxcode,
+            valptr,
+            values,
+        })
     }
 
     fn decode(&self, br: &mut BitReader) -> Result<u8> {
@@ -166,7 +171,13 @@ struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8], pos: usize) -> Self {
-        Self { data, pos, byte: 0, nbits: 0, hit_marker: false }
+        Self {
+            data,
+            pos,
+            byte: 0,
+            nbits: 0,
+            hit_marker: false,
+        }
     }
 
     fn read_bit(&mut self) -> Result<u8> {
@@ -472,9 +483,7 @@ impl<'a> Decoder<'a> {
             let hs = (seg[off + 1] >> 4) as usize;
             let vs = (seg[off + 1] & 0x0F) as usize;
             if !(1..=4).contains(&hs) || !(1..=4).contains(&vs) {
-                return Err(format!(
-                    "faktor sampling JPEG {hs}×{vs} tidak valid"
-                ));
+                return Err(format!("faktor sampling JPEG {hs}×{vs} tidak valid"));
             }
             self.components.push(Component {
                 id: seg[off],
@@ -552,7 +561,9 @@ impl<'a> Decoder<'a> {
     }
 
     fn seg_u8(&self, seg: &[u8], off: usize) -> Result<u8> {
-        seg.get(off).copied().ok_or_else(|| "segment DQT JPEG terpotong".to_string())
+        seg.get(off)
+            .copied()
+            .ok_or_else(|| "segment DQT JPEG terpotong".to_string())
     }
 
     fn read_dht(&mut self, seg: &[u8]) -> Result<()> {
@@ -672,7 +683,11 @@ impl<'a> Decoder<'a> {
         // Scan non-interleaved punya satu blok per iterasi; interleaved punya
         // satu MCU (yang bisa berisi beberapa blok per komponen).
         let single = scan.comps.len() == 1;
-        let iterations = if single { 0 } else { self.mcus_x * self.mcus_y };
+        let iterations = if single {
+            self.single_block_count(scan)
+        } else {
+            self.mcus_x * self.mcus_y
+        };
 
         let mut mcu = 0usize;
         let mut eobrun: u32 = 0;
@@ -680,7 +695,7 @@ impl<'a> Decoder<'a> {
         loop {
             let blocks: Vec<(usize, usize, usize)> = if single {
                 // Dijalankan per blok dalam plane komponen ini.
-                if mcu >= self.single_block_count(scan) {
+                if mcu >= iterations {
                     break;
                 }
                 let c = &self.components[scan.comps[0]];
@@ -711,19 +726,29 @@ impl<'a> Decoder<'a> {
             for (ci, bx, by) in blocks {
                 let (ss, se, ah, al) = (scan.ss, scan.se, scan.ah, scan.al);
                 if self.progressive {
-                    self.decode_block_progressive(ci, bx, by, ss, se, ah, al, &mut br, &mut eobrun)?;
+                    self.decode_block_progressive(
+                        ci,
+                        bx,
+                        by,
+                        ss,
+                        se,
+                        ah,
+                        al,
+                        &mut br,
+                        &mut eobrun,
+                    )?;
                 } else {
                     self.decode_block_baseline(ci, bx, by, &mut br)?;
                 }
             }
 
             mcu += 1;
-            if single && mcu >= self.single_block_count(scan) {
+            if single && mcu >= iterations {
                 break;
             }
             if self.restart_interval > 0
                 && mcu.is_multiple_of(self.restart_interval)
-                && mcu < iterations.max(1)
+                && mcu < iterations
             {
                 br.restart()?;
                 for c in scan.comps.iter() {
@@ -770,11 +795,16 @@ impl<'a> Decoder<'a> {
             c.pred = pred;
             (c.blocks_w, c.coeffs.as_mut_slice())
         };
-        if bx >= bw || by * bw >= coeffs.len() / 64 {
-            return Ok(());
-        }
-        let base = (by * bw + bx) * 64;
-        coeffs[base] = pred as i16;
+        // Interleaved scans include dummy edge blocks. Consume their
+        // entropy and update DC prediction even though they have no pixels.
+        let mut padding = [0i16; 64];
+        let block = if bx >= bw || by * bw >= coeffs.len() / 64 {
+            &mut padding[..]
+        } else {
+            let base = (by * bw + bx) * 64;
+            &mut coeffs[base..base + 64]
+        };
+        block[0] = pred as i16;
 
         let ac = &self.ac_tables[ac_tbl];
         let mut k = 1usize;
@@ -794,7 +824,7 @@ impl<'a> Decoder<'a> {
                 break;
             }
             let v = extend(br.read_bits(s)?, s);
-            coeffs[base + ZIGZAG[k] as usize] = v as i16;
+            block[ZIGZAG[k] as usize] = v as i16;
             k += 1;
         }
         Ok(())
@@ -819,8 +849,10 @@ impl<'a> Decoder<'a> {
             let c = &self.components[ci];
             (c.blocks_w, c.blocks_h)
         };
-        if bx >= bw || by >= blocks_h {
-            return Ok(());
+        // Only DC scans can be interleaved in progressive JPEG.
+        let padding = bx >= bw || by >= blocks_h;
+        if padding && ss != 0 {
+            return Err("invalid progressive AC block".into());
         }
         let base = (by * bw + bx) * 64;
 
@@ -840,7 +872,9 @@ impl<'a> Decoder<'a> {
             if ah == 0 {
                 // --- DC first ---
                 if !have_dc(self) {
-                    return Err("scan JPEG merujuk tabel Huffman DC yang belum didefinisikan".into());
+                    return Err(
+                        "scan JPEG merujuk tabel Huffman DC yang belum didefinisikan".into(),
+                    );
                 }
                 let t = self.dc_tables[dc_tbl].decode(br)? as u32;
                 if t > 16 {
@@ -850,7 +884,9 @@ impl<'a> Decoder<'a> {
                 let c = &mut self.components[ci];
                 c.pred += diff;
                 let v = c.pred << al;
-                c.coeffs[base] = v as i16;
+                if !padding {
+                    c.coeffs[base] = v as i16;
+                }
             } else {
                 // --- DC refine: satu bit per blok, tanpa Huffman ---
                 // libjpeg memakai `|=` polos di sini. Koefisien sudah digeser
@@ -859,7 +895,7 @@ impl<'a> Decoder<'a> {
                 // (dua's complement).
                 let p1 = 1i16 << al;
                 let bit = br.read_bit()?;
-                if bit == 1 {
+                if bit == 1 && !padding {
                     self.components[ci].coeffs[base] |= p1;
                 }
             }
@@ -1066,7 +1102,11 @@ impl<'a> Decoder<'a> {
                     pixels[o + 2] = v;
                 }
             }
-            return Ok(Decoded { width: self.width, height: self.height, pixels });
+            return Ok(Decoded {
+                width: self.width,
+                height: self.height,
+                pixels,
+            });
         }
 
         // 3 komponen: YCbCr kecuali kalau Adobe bilang transform = 0 (RGB).
@@ -1101,7 +1141,11 @@ impl<'a> Decoder<'a> {
             }
         }
 
-        Ok(Decoded { width: self.width, height: self.height, pixels })
+        Ok(Decoded {
+            width: self.width,
+            height: self.height,
+            pixels,
+        })
     }
 
     /// IDCT + level shift untuk seluruh blok satu komponen.
@@ -1203,7 +1247,8 @@ mod tests {
         let mut buf = Vec::new();
         let mut enc = Encoder::new(&mut buf, quality);
         enc.set_sampling_factor(sf);
-        enc.encode(pixels, w as u16, h as u16, ColorType::Rgb).unwrap();
+        enc.encode(pixels, w as u16, h as u16, ColorType::Rgb)
+            .unwrap();
         decode(&buf).unwrap()
     }
 
@@ -1240,7 +1285,10 @@ mod tests {
     fn decode_gambar_solid_putih() {
         let px = vec![255u8; 16 * 16 * 3];
         let d = round_trip(&px, 16, 16, 90, 1);
-        assert!(d.pixels.iter().all(|&v| v == 255), "putih harus tetap putih");
+        assert!(
+            d.pixels.iter().all(|&v| v == 255),
+            "putih harus tetap putih"
+        );
     }
 
     #[test]
@@ -1304,19 +1352,27 @@ mod tests {
     #[test]
     fn reject_file_bukan_jpeg() {
         let err = decode(b"ini bukan jpeg").unwrap_err();
-        assert!(err.contains("JPEG"), "pesan harus menyebut JPEG, dapat: {err}");
+        assert!(
+            err.contains("JPEG"),
+            "pesan harus menyebut JPEG, dapat: {err}"
+        );
     }
 
     #[test]
     fn reject_soi_saja() {
         let err = decode(&[0xFF, 0xD8]).unwrap_err();
-        assert!(err.contains("SOF") || err.contains("terpotong"), "dapat: {err}");
+        assert!(
+            err.contains("SOF") || err.contains("terpotong"),
+            "dapat: {err}"
+        );
     }
 
     #[test]
     fn reject_marker_berubah_di_medio_stream() {
         let mut buf = Vec::new();
-        Encoder::new(&mut buf, 90).encode(&test_image(16, 16), 16, 16, ColorType::Rgb).unwrap();
+        Encoder::new(&mut buf, 90)
+            .encode(&test_image(16, 16), 16, 16, ColorType::Rgb)
+            .unwrap();
         // Putuskan di tengah -> entropy data terpotong.
         let truncated = &buf[..buf.len() * 2 / 3];
         match decode(truncated) {
@@ -1335,8 +1391,8 @@ mod tests {
         // + 3 per komponen.
         f.extend_from_slice(&(2u16 + 1 + 2 + 2 + 1 + 3).to_be_bytes());
         f.push(8); // precision
-        // 8000×8000 = 64 juta piksel, melewati batas 60 juta. (4000×4000
-        // hanya 16 juta — masih diterima, jadi angka di sini disengaja.)
+                   // 8000×8000 = 64 juta piksel, melewati batas 60 juta. (4000×4000
+                   // hanya 16 juta — masih diterima, jadi angka di sini disengaja.)
         f.extend_from_slice(&8000u16.to_be_bytes());
         f.extend_from_slice(&8000u16.to_be_bytes());
         f.push(1); // 1 komponen

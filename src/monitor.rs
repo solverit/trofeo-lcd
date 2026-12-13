@@ -2,101 +2,12 @@
 use super::{
     dashboard::Rect, fit_text_scale, format_uptime, inferrig, ColorMode, Framebuffer, Marquee,
 };
+use crate::charts::{Charts, Metric, Metric::*, BINS, GIB, METRICS};
+use crate::telemetry::{Host, Telemetry};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
-use std::sync::Arc;
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub(super) struct Board {
-    profile: Option<NamedProfile>,
-    lifecycle: Lifecycle,
-    telemetry: Telemetry,
-}
-
-#[derive(Deserialize)]
-struct NamedProfile {
-    name: String,
-}
-
-#[derive(Default, Deserialize)]
-struct Lifecycle {
-    active_profile: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Telemetry {
-    #[serde(flatten)]
-    current: Sample,
-    history: Vec<Sample>,
-    run_started_at: Option<DateTime<Utc>>,
-    #[serde(flatten)]
-    context: Context,
-    usage: Context,
-    error: String,
-}
-
-#[derive(Default, Deserialize)]
-struct Context {
-    context_current: Option<u64>,
-    context_configured: Option<u64>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Sample {
-    sampled_at: Option<DateTime<Utc>>,
-    generation_tokens_per_second: Option<f64>,
-    host: Host,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Host {
-    gpu: Processor,
-    cpu: Processor,
-    gpu_memory: Memory,
-    memory: Memory,
-    apu_power_watts: Option<f64>,
-    network_rx_bytes_per_second: Option<f64>,
-    network_tx_bytes_per_second: Option<f64>,
-}
-
-#[derive(Default, Deserialize)]
-struct Processor {
-    utilization_percent: Option<f64>,
-    temperature_c: Option<f64>,
-}
-
-#[derive(Default, Deserialize)]
-struct Memory {
-    used_bytes: Option<u64>,
-    total_bytes: Option<u64>,
-    budget_bytes: Option<u64>,
-    kind: Option<String>,
-}
-
-pub(super) fn poll(agent: &ureq::Agent, url: &str) -> Option<Arc<Board>> {
-    inferrig::get(agent, format!("{url}/api/status-board"))
-        .ok()
-        .map(Arc::new)
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Metric {
-    Speed,
-    Gpu,
-    VideoMemory,
-    Temp,
-    Power,
-    Cpu,
-    Ram,
-    Net,
-}
-use Metric::*;
-const METRICS: [Metric; 8] = [Speed, Gpu, VideoMemory, Temp, Power, Cpu, Ram, Net];
-const GIB: f64 = 1073741824.0;
+use inferrig::InferrigState as Board;
+#[cfg(test)]
+use inferrig::Lifecycle;
 
 impl Metric {
     fn label(self, host: &Host) -> &'static str {
@@ -113,20 +24,6 @@ impl Metric {
             Cpu => "CPU LOAD",
             Ram => "SYSTEM RAM",
             Net => "NET RX+TX",
-        }
-    }
-
-    fn value(self, sample: &Sample) -> Option<f64> {
-        let host = &sample.host;
-        match self {
-            Speed => sample.generation_tokens_per_second,
-            Gpu => host.gpu.utilization_percent,
-            VideoMemory => host.gpu_memory.used_bytes.map(|n| n as f64 / GIB),
-            Temp => host.gpu.temperature_c,
-            Power => host.apu_power_watts,
-            Cpu => host.cpu.utilization_percent,
-            Ram => host.memory.used_bytes.map(|n| n as f64 / GIB),
-            Net => Some(host.network_rx_bytes_per_second? + host.network_tx_bytes_per_second?),
         }
     }
 
@@ -203,19 +100,30 @@ fn header(
     r: Rect,
 ) {
     let t = board.map(|b| &b.telemetry);
-    let name = board.map_or("INFERRIG OFFLINE", |b| {
+    let name = board.map_or("CONNECTING", |b| {
+        if let Some(warning) = b.warning() {
+            return warning;
+        }
         b.profile
             .as_ref()
             .map(|p| p.name.as_str())
             .filter(|s| !s.is_empty())
-            .or(b.lifecycle.active_profile.as_deref())
+            .or(b
+                .lifecycle
+                .as_ref()
+                .and_then(|l| l.active_profile.as_deref()))
             .unwrap_or("NO ACTIVE PROFILE")
     });
     let uptime = t.and_then(|t| t.run_started_at).map_or_else(
         || "--".into(),
         |start| format_uptime((now - start).num_seconds().max(0) as u64),
     );
-    let uptime = format!("UP {uptime}");
+    let uptime = match board
+        .filter(|b| matches!(b.status, inferrig::Status::Ready | inferrig::Status::Legacy))
+    {
+        Some(b) => format!("{} MIN   UP {uptime}", b.telemetry.minutes()),
+        None => format!("UP {uptime}"),
+    };
     let detail = (r.h / 20).clamp(1, 3).min((r.w / 210).max(1));
     let up_width = Framebuffer::text_width(&uptime, detail);
     let stacked = r.w < 280;
@@ -249,9 +157,10 @@ fn header(
         MUTED,
     );
 
-    let t = t.filter(|t| t.error.is_empty());
-    let used = t.and_then(|t| t.context.context_current.or(t.usage.context_current));
-    let total = t.and_then(|t| t.context.context_configured.or(t.usage.context_configured));
+    let (used, total) = t
+        .filter(|t| t.valid_inference())
+        .map(Telemetry::context_pair)
+        .unwrap_or_default();
     let ratio = used
         .zip(total)
         .filter(|(_, n)| *n > 0)
@@ -295,31 +204,14 @@ fn header(
     }
 }
 
-// One column per five seconds of server samples. Missing readings leave gaps.
-const BINS: usize = 12;
-fn history(t: &Telemetry, metric: Metric) -> [Option<f64>; BINS] {
-    let mut bins = [None; BINS];
-    let Some(end) = t.current.sampled_at else {
-        return bins;
-    };
-    for sample in &t.history {
-        let Some(at) = sample.sampled_at else {
-            continue;
-        };
-        let age = (end - at).num_milliseconds();
-        if (0..60_000).contains(&age) {
-            bins[BINS - 1 - age as usize / 5000] = metric.value(sample);
-        }
-    }
-    bins[BINS - 1] = if metric == Speed && !t.error.is_empty() {
-        None
-    } else {
-        metric.value(&t.current)
-    };
-    bins
-}
-
-fn card(fb: &mut Framebuffer, r: Rect, t: &Telemetry, metric: Metric, accent: Rgb) {
+fn card(
+    fb: &mut Framebuffer,
+    r: Rect,
+    t: &Telemetry,
+    charts: &Charts,
+    metric: Metric,
+    accent: Rgb,
+) {
     let host = &t.current.host;
     let label = metric.label(host);
     let pad = (r.w / 22).clamp(4, 18);
@@ -347,9 +239,13 @@ fn card(fb: &mut Framebuffer, r: Rect, t: &Telemetry, metric: Metric, accent: Rg
     );
     text(fb, inner.x, r.y, label, label_scale, MUTED);
 
-    let value = metric
-        .value(&t.current)
-        .filter(|_| metric != Speed || t.error.is_empty());
+    let value = metric.value(&t.current).filter(|_| {
+        if metric == Speed {
+            t.valid_inference()
+        } else {
+            t.valid_host()
+        }
+    });
     let (main, unit) = metric.formatted(value, host);
     let small = fit_text_scale(&unit, inner.w / 2, cap);
     let unit_w = Framebuffer::text_width(&unit, small);
@@ -374,7 +270,7 @@ fn card(fb: &mut Framebuffer, r: Rect, t: &Telemetry, metric: Metric, accent: Rg
         MUTED,
     );
 
-    let bins = history(t, metric);
+    let bins = charts.bins(metric);
     let max = metric
         .ceiling(host)
         .unwrap_or_else(|| bins.iter().flatten().copied().fold(1.0, f64::max));
@@ -393,9 +289,13 @@ fn card(fb: &mut Framebuffer, r: Rect, t: &Telemetry, metric: Metric, accent: Rg
         },
         EDGE,
     );
-    for (i, sample) in bins.iter().enumerate() {
-        if let Some(v) = sample {
-            let col = chart.col(i as u32, BINS as u32);
+    let columns = (chart.w / 3).clamp(1, BINS as u32);
+    for i in 0..columns {
+        let start = (i * BINS as u32 / columns) as usize;
+        let end = ((i + 1) * BINS as u32 / columns) as usize;
+        if let Some(v) = bins[start..end].iter().rev().flatten().next() {
+            let col = chart.col(i, columns);
+            let width = col.w.saturating_sub(2).max(1);
             let h = ((v / max).clamp(0.0, 1.0) * graph_h as f64).round() as u32;
             let h = h.max(1);
             fill(
@@ -403,8 +303,8 @@ fn card(fb: &mut Framebuffer, r: Rect, t: &Telemetry, metric: Metric, accent: Rg
                 Rect {
                     y: bottom - h,
                     h,
-                    w: col.w.saturating_sub(2),
-                    ..col
+                    x: col.x + col.w.saturating_sub(width) / 2,
+                    w: width,
                 },
                 if metric == Temp { AMBER } else { accent },
             );
@@ -454,14 +354,14 @@ pub(super) fn draw(
         w: w - margin,
         h: h - y - margin / 2,
     };
-    let empty = Telemetry::default();
-    let t = board.map_or(&empty, |b| &b.telemetry);
+    let empty = Board::default();
+    let board = board.unwrap_or(&empty);
     for (i, metric) in METRICS.iter().copied().enumerate() {
         let tile = area
             .row(i as u32 / cols, 8 / cols)
             .col(i as u32 % cols, cols)
             .inset(margin / 2, margin / 2);
-        card(fb, tile, t, metric, accent);
+        card(fb, tile, &board.telemetry, &board.charts, metric, accent);
     }
 }
 
@@ -472,13 +372,140 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn numeric_profile_does_not_hide_telemetry() {
+        let board: inferrig::Snapshot = serde_json::from_value(json!({
+            "profile":{"id":42,"name":"Coder"}, "model":{"id":23,"name":"Qwen"},
+            "lifecycle":{"active_profile":42,"active_model":23,"state":"ready"},
+            "telemetry":{"host":{"cpu":{"utilization_percent":35}}}
+        }))
+        .unwrap();
+        assert_eq!(board.lifecycle.active_profile.as_deref(), Some("42"));
+        assert_eq!(board.profile.unwrap().name, "Coder");
+        assert_eq!(Cpu.value(&board.telemetry.current), Some(35.));
+        for id in [json!(null), json!(0), json!("")] {
+            let lifecycle: Lifecycle =
+                serde_json::from_value(json!({"active_profile":id,"state":"idle"})).unwrap();
+            assert!(lifecycle.active_profile.is_none());
+        }
+    }
+
+    fn poll_fixture<T>(body: &str, poll: fn(&ureq::Agent, &str) -> T) -> T {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut socket,_)=listener.accept().unwrap();
+                let mut lines=BufReader::new(&socket).lines().map(|line|line.unwrap());
+                assert!(lines.next().unwrap().starts_with("GET /api/status-board "));
+                for line in lines { if line.is_empty(){break;} }
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            });
+            poll(
+                &ureq::Agent::config_builder().proxy(None).build().into(),
+                &url,
+            )
+        })
+    }
+
+    #[test]
+    fn twenty_four_bars_keep_two_pixels_between_neighbors() {
+        let mut fb = Framebuffer::new(Resolution::new(290, 130));
+        let end: DateTime<Utc> = "2026-01-01T12:05:00Z".parse().unwrap();
+        let samples: Vec<_> = (0..=60)
+            .map(|i| {
+                json!({
+                    "sampled_at":end-chrono::Duration::seconds((60-i)*5),
+                    "host":{"cpu":{"utilization_percent":50}}
+                })
+            })
+            .collect();
+        let t: Telemetry =
+            serde_json::from_value(json!({"history_minutes":5,"history":samples})).unwrap();
+        card(
+            &mut fb,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 290,
+                h: 130,
+            },
+            &t,
+            &Charts::from_response(&t),
+            Cpu,
+            MINT,
+        );
+        let row = &fb.as_bytes().as_chunks::<3>().0.as_chunks::<290>().0[118];
+        let bright = |p: &[u8; 3]| *p == [MINT.0, MINT.1, MINT.2];
+        let bars: Vec<_> = row
+            .split(|p| !bright(p))
+            .filter(|r| !r.is_empty())
+            .collect();
+        assert_eq!(bars.len(), 24);
+        assert!(bars.iter().all(|bar| bar.len() == 9));
+        let gaps: Vec<_> = row.split(bright).filter(|r| !r.is_empty()).collect();
+        assert!(gaps[1..24].iter().all(|g| g.len() == 2));
+    }
+
+    #[test]
+    fn live_period_switches_replace_the_whole_response() {
+        for minutes in [1, 5, 25, 3, 10, 15, 20, 1] {
+            let end: DateTime<Utc> = "2026-01-01T12:25:00Z".parse().unwrap();
+            let samples: Vec<_> = (0..=minutes * 12)
+                .map(|i| {
+                    json!({
+                        "sampled_at":end-chrono::Duration::seconds((minutes*12-i)*5),
+                        "generation_tokens_per_second":i
+                    })
+                })
+                .collect();
+            let body = json!({"lifecycle":{"state":"ready","active_profile":42},
+                "telemetry":{"interval_seconds":5,"history_minutes":minutes,"history":samples}})
+            .to_string();
+            let state = poll_fixture(&body, inferrig::poll);
+            assert_eq!(state.status, inferrig::Status::Ready);
+            assert_eq!(i64::from(state.telemetry.minutes()), minutes);
+            let bins = state.charts.bins(Speed);
+            assert_eq!(
+                bins.iter().flatten().count(),
+                if minutes == 1 { 13 } else { 24 }
+            );
+            assert_eq!(bins[BINS - 1], Some((minutes * 12) as f64));
+        }
+    }
+
+    #[test]
+    fn invalid_response_and_old_server_are_distinct() {
+        for invalid in [
+            "{}",
+            r#"{"lifecycle":{"state":"ready"},"telemetry":{"history_minutes":4}}"#,
+        ] {
+            assert_eq!(
+                poll_fixture(invalid, inferrig::poll).status,
+                inferrig::Status::Invalid
+            );
+        }
+        let state = poll_fixture(
+            r#"{"lifecycle":{"state":"idle"},"telemetry":{"history":[]}}"#,
+            inferrig::poll,
+        );
+        assert_eq!(state.status, inferrig::Status::Ready);
+        assert_eq!(state.telemetry.minutes(), 1);
+    }
+
+    #[test]
     fn status_board_metrics_and_frames() {
         let now: DateTime<Utc> = "2026-01-02T03:04:05Z".parse().unwrap();
         let speeds = [
             13.5, 28.1, 38.2, 33.4, 41.9, 44.6, 48.8, 41.3, 32.6, 38.2, 42.8, 45.1,
         ];
-        let samples: Vec<_> = speeds.iter().enumerate().map(|(i, speed)| {
-            let at = now - chrono::Duration::seconds(5 * (11 - i as i64));
+        let samples:Vec<_>=(0..=60).map(|index|{
+            let i=((index+11)%12) as usize;
+            let speed=speeds[i];
+            let at=now-chrono::Duration::seconds(5*(60-index));
             json!({
                 "sampled_at": at,
                 "generation_tokens_per_second": speed,
@@ -495,19 +522,30 @@ mod tests {
         }).collect();
         let mut telemetry = samples.last().unwrap().clone();
         telemetry["history"] = json!(samples);
+        telemetry["history_minutes"] = json!(5);
+        telemetry["interval_seconds"] = json!(5);
         telemetry["run_started_at"] = json!(now - chrono::Duration::seconds(8717));
         telemetry["context_current"] = json!(10240);
         telemetry["context_configured"] = json!(32768);
-        let board: Board = serde_json::from_value(json!({
-            "profile": {"id":"profile-1","name":"Qwen3 Coder"},
-            "lifecycle": {"active_profile":"profile-1","active_model":"different-model"},
-            "telemetry":telemetry
-        }))
-        .unwrap();
+        let response = json!({
+            "profile": {"id":42,"name":"Qwen3 Coder","parallel":1},
+            "model":{"id":23,"name":"Модель Qwen3"},
+            "runtime":{"id":7,"name":"llama.cpp"},
+            "lifecycle": {"state":"ready","active_profile":42,"active_model":23,"active_runtime":7},
+            "telemetry":telemetry,
+            "updated_at":now,
+        })
+        .to_string();
+        let board = poll_fixture(&response, inferrig::poll);
+        assert_eq!(
+            board.lifecycle.as_ref().unwrap().active_model.as_deref(),
+            Some("Модель Qwen3")
+        );
         let t = &board.telemetry;
         assert_eq!(t.context.context_current, Some(10240));
         assert_eq!(t.current.generation_tokens_per_second, Some(45.1));
-        assert_eq!(history(t, Speed), speeds.map(Some));
+        assert!(board.charts.bins(Speed).iter().all(Option::is_some));
+        assert_eq!(board.charts.bins(Speed)[23], Some(45.1));
         assert_eq!(Net.value(&t.current), Some(9.5 * 1048576.0));
         assert_eq!(VideoMemory.ceiling(&t.current.host), Some(12.0));
 
@@ -526,10 +564,14 @@ mod tests {
                 draw(&mut fb, state, now, &mut Marquee::new(), ColorMode::Default);
                 let has_bar = fb
                     .as_bytes()
-                    .chunks_exact(3)
-                    .any(|p| p == [AMBER.0, AMBER.1, AMBER.2]);
+                    .as_chunks::<3>()
+                    .0
+                    .contains(&[AMBER.0, AMBER.1, AMBER.2]);
                 assert_eq!(has_bar, state.is_some());
             }
+            let jpeg = fb.to_jpeg(75).unwrap();
+            let decoded = trofeo_lcd::jpeg_decode::decode(&jpeg).unwrap();
+            assert_eq!((decoded.width, decoded.height), (w, h));
             std::fs::write(
                 dir.join(format!("monitor-{w}x{h}.png")),
                 png_save::encode(&fb),
@@ -552,8 +594,27 @@ mod tests {
         }))
         .unwrap();
         let mut expected = [None; BINS];
-        expected[7] = Some(42.0);
-        assert_eq!(history(&t, Speed), expected);
+        // The current reading is newer than the last point. It must not move the axis.
+        expected[6] = Some(1.0);
+        expected[BINS - 1] = Some(42.0);
+        assert_eq!(Charts::from_response(&t).bins(Speed), &expected);
         assert_eq!(Net.value(&t.current), None);
+    }
+    #[test]
+    fn backend_error_keeps_newer_host_samples() {
+        let t: Telemetry = serde_json::from_value(json!({
+            "sampled_at":"2026-12-13T10:00:00Z","error":"backend down",
+            "host":{"sampled_at":"2026-12-13T10:00:15Z","cpu":{"utilization_percent":80}},
+            "history":[
+                {"sampled_at":"2026-12-13T10:00:05Z","host":{"cpu":{"utilization_percent":36}}},
+                {"sampled_at":"2026-12-13T10:00:10Z","host":{"cpu":{"utilization_percent":55}}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            &Charts::from_response(&t).bins(Cpu)[22..],
+            &[Some(36.), Some(55.)]
+        );
+        assert_eq!(Cpu.value(&t.current), Some(80.));
     }
 }
